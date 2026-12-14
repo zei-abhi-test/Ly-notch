@@ -4,7 +4,9 @@ use crate::core::activities::{
     ActivityQueue, ActivityStatus, LiveActivityPayload, ScriptOutputPayload,
 };
 use crate::core::config::{parse_hex_color, NotchConfig};
-use crate::core::events::{MediaTrack, PlatformEvent, PlaybackState};
+use crate::core::events::{MediaTrack, NotificationPill, PlatformEvent, PlaybackState};
+use crate::core::shelf::FileShelf;
+use crate::core::timer::{FocusTimer, TimerStatus};
 
 pub const VISUALIZER_BARS: usize = 16;
 
@@ -77,18 +79,44 @@ impl Default for MediaState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct VolumeOsdState {
-    pub active: bool,
-    pub level: f32,
-    pub muted: bool,
+pub enum SystemOsdKind {
+    Volume { level: f32, muted: bool },
+    Brightness { percent: u8 },
+    CapsLock { enabled: bool },
+    Battery { percent: u8, charging: bool },
 }
 
-impl Default for VolumeOsdState {
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SystemOsdState {
+    pub active: bool,
+    pub kind: SystemOsdKind,
+}
+
+impl Default for SystemOsdState {
     fn default() -> Self {
         Self {
             active: false,
-            level: 0.0,
-            muted: false,
+            kind: SystemOsdKind::Volume {
+                level: 0.0,
+                muted: false,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatteryState {
+    pub known: bool,
+    pub percent: u8,
+    pub charging: bool,
+}
+
+impl Default for BatteryState {
+    fn default() -> Self {
+        Self {
+            known: false,
+            percent: 100,
+            charging: false,
         }
     }
 }
@@ -120,6 +148,20 @@ pub struct ScriptPillSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct TimerSnapshot {
+    pub status: TimerStatus,
+    pub remaining_secs: u32,
+    pub progress: f32,
+    pub formatted: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ShelfSnapshot {
+    pub labels: Vec<String>,
+    pub drag_hovering: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct UiSnapshot {
     pub width: f32,
     pub height: f32,
@@ -133,14 +175,19 @@ pub struct UiSnapshot {
     pub has_track: bool,
     pub art_revision: u64,
     pub bars: [f32; VISUALIZER_BARS],
-    pub osd: VolumeOsdState,
+    pub osd: SystemOsdState,
+    pub battery: BatteryState,
     pub privacy: PrivacyState,
     pub activity: Option<ActivitySnapshot>,
     pub script_pill: Option<ScriptPillSnapshot>,
+    pub timer: TimerSnapshot,
+    pub shelf: ShelfSnapshot,
+    pub notification: Option<NotificationPill>,
 }
 
 impl Default for UiSnapshot {
     fn default() -> Self {
+        let default_timer = FocusTimer::default();
         Self {
             width: 148.0,
             height: 32.0,
@@ -154,10 +201,19 @@ impl Default for UiSnapshot {
             has_track: false,
             art_revision: 0,
             bars: [0.0; VISUALIZER_BARS],
-            osd: VolumeOsdState::default(),
+            osd: SystemOsdState::default(),
+            battery: BatteryState::default(),
             privacy: PrivacyState::default(),
             activity: None,
             script_pill: None,
+            timer: TimerSnapshot {
+                status: default_timer.status,
+                remaining_secs: default_timer.remaining_secs,
+                progress: 0.0,
+                formatted: default_timer.formatted_mm_ss(),
+            },
+            shelf: ShelfSnapshot::default(),
+            notification: None,
         }
     }
 }
@@ -182,10 +238,14 @@ pub struct NotchCore {
     pub config: NotchConfig,
     pub theme: ThemeConfig,
     pub media: MediaState,
-    pub osd: VolumeOsdState,
+    pub osd: SystemOsdState,
+    pub battery: BatteryState,
     pub privacy: PrivacyState,
     pub activities: ActivityQueue,
     pub scripts: BTreeMap<String, ScriptOutputPayload>,
+    pub timer: FocusTimer,
+    pub shelf: FileShelf,
+    pub notification: Option<NotificationPill>,
 }
 
 impl Default for NotchCore {
@@ -200,10 +260,14 @@ impl Default for NotchCore {
             config,
             theme,
             media: MediaState::default(),
-            osd: VolumeOsdState::default(),
+            osd: SystemOsdState::default(),
+            battery: BatteryState::default(),
             privacy: PrivacyState::default(),
             activities: ActivityQueue::default(),
             scripts: BTreeMap::new(),
+            timer: FocusTimer::default(),
+            shelf: FileShelf::default(),
+            notification: None,
         }
     }
 }
@@ -220,19 +284,32 @@ impl NotchCore {
             };
         }
 
-        if self.hovered {
+        if self.hovered || self.shelf.drag_hovering {
+            let height = if !self.shelf.is_empty() || self.shelf.drag_hovering {
+                104.0
+            } else {
+                96.0
+            };
             PillTarget {
                 width: 360.0,
-                height: 96.0,
+                height,
                 corner_radius: self.theme.corner_radius_expanded,
                 content_opacity: 1.0,
                 offset_x: 0.0,
             }
         } else if self.osd.active {
             PillTarget {
-                width: 224.0,
+                width: 232.0,
                 height: 38.0,
                 corner_radius: 19.0,
+                content_opacity: 1.0,
+                offset_x: 0.0,
+            }
+        } else if self.notification.is_some() {
+            PillTarget {
+                width: 310.0,
+                height: 54.0,
+                corner_radius: 24.0,
                 content_opacity: 1.0,
                 offset_x: 0.0,
             }
@@ -241,6 +318,14 @@ impl NotchCore {
                 width: 268.0,
                 height: 44.0,
                 corner_radius: 22.0,
+                content_opacity: 1.0,
+                offset_x: 0.0,
+            }
+        } else if self.timer.is_visible_badge() {
+            PillTarget {
+                width: 196.0,
+                height: 34.0,
+                corner_radius: 17.0,
                 content_opacity: 1.0,
                 offset_x: 0.0,
             }
@@ -253,13 +338,16 @@ impl NotchCore {
                 offset_x: 0.0,
             }
         } else {
-            let extra_w = if self.media.playback == PlaybackState::Playing {
-                28.0
-            } else if self.privacy.camera_active || self.privacy.mic_active {
-                16.0
-            } else {
-                0.0
-            };
+            let mut extra_w = 0.0;
+            if self.media.playback == PlaybackState::Playing {
+                extra_w += 28.0;
+            }
+            if self.privacy.camera_active || self.privacy.mic_active {
+                extra_w += 16.0;
+            }
+            if !self.shelf.is_empty() {
+                extra_w += 24.0;
+            }
             PillTarget {
                 width: 148.0 + extra_w,
                 height: 32.0,
@@ -311,11 +399,50 @@ impl NotchCore {
     }
 
     pub fn apply_volume(&mut self, level: f32, muted: bool) {
-        self.osd = VolumeOsdState {
+        self.osd = SystemOsdState {
             active: true,
-            level: level.clamp(0.0, 1.0),
-            muted,
+            kind: SystemOsdKind::Volume {
+                level: level.clamp(0.0, 1.0),
+                muted,
+            },
         };
+    }
+
+    pub fn apply_brightness(&mut self, percent: u8) {
+        self.osd = SystemOsdState {
+            active: true,
+            kind: SystemOsdKind::Brightness {
+                percent: percent.min(100),
+            },
+        };
+    }
+
+    pub fn apply_caps_lock(&mut self, enabled: bool) {
+        self.osd = SystemOsdState {
+            active: true,
+            kind: SystemOsdKind::CapsLock { enabled },
+        };
+    }
+
+    pub fn apply_power_status(&mut self, percent: u8, charging: bool) -> bool {
+        let prev = self.battery;
+        let clamped = percent.min(100);
+        self.battery = BatteryState {
+            known: true,
+            percent: clamped,
+            charging,
+        };
+        let charging_toggled = prev.known && prev.charging != charging;
+        if charging_toggled {
+            self.osd = SystemOsdState {
+                active: true,
+                kind: SystemOsdKind::Battery {
+                    percent: clamped,
+                    charging,
+                },
+            };
+        }
+        charging_toggled
     }
 
     pub fn clear_osd(&mut self) -> bool {
@@ -351,6 +478,22 @@ impl NotchCore {
             _ => {
                 self.scripts.remove(&id);
             }
+        }
+    }
+
+    pub fn timer_snapshot(&self) -> TimerSnapshot {
+        TimerSnapshot {
+            status: self.timer.status,
+            remaining_secs: self.timer.remaining_secs,
+            progress: self.timer.progress(),
+            formatted: self.timer.formatted_mm_ss(),
+        }
+    }
+
+    pub fn shelf_snapshot(&self) -> ShelfSnapshot {
+        ShelfSnapshot {
+            labels: self.shelf.item_labels(),
+            drag_hovering: self.shelf.drag_hovering,
         }
     }
 
@@ -394,9 +537,17 @@ impl NotchCore {
         if !config.modules.ipc {
             self.activities.clear();
         }
-        self.scripts.retain(|id, _| {
-            config.script_modules.iter().any(|m| &m.id == id)
-        });
+        if !config.modules.timer {
+            self.timer.reset();
+        }
+        if !config.modules.file_shelf {
+            self.shelf.clear();
+        }
+        if !config.modules.notifications {
+            self.notification = None;
+        }
+        self.scripts
+            .retain(|id, _| config.script_modules.iter().any(|m| &m.id == id));
         self.config = config;
         let now_visible = self.is_visible();
         if !now_visible {
