@@ -1,30 +1,34 @@
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::INFINITE;
+use windows::Win32::UI::Input::KeyboardAndMouse::DragDetect;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, KillTimer, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage,
     RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     GWLP_USERDATA, GWL_EXSTYLE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
     SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT,
-    WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    WS_VISIBLE,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{w, Result};
 
 use crate::core::events::PlatformEvent;
-use crate::platform::input::{read_cursor_window_coords, register_mouse_raw_input};
+use crate::platform::input::{read_raw_input, register_mouse_raw_input, RawInputEvent};
+use crate::platform::system_osd::handle_power_broadcast;
 use crate::platform::time::FrameClock;
 use crate::platform::tray::{TrayIcon, WM_APP_TRAY};
 
 pub const WM_APP_WAKE: u32 = WM_APP + 1;
 const OSD_TIMER_ID: usize = 1;
 const ACTIVITY_TIMER_ID: usize = 2;
+const FOCUS_TIMER_ID: usize = 3;
+const NOTIFICATION_TIMER_ID: usize = 4;
 
 pub struct NotchWindow {
     pub hwnd: HWND,
@@ -155,6 +159,30 @@ impl NotchWindow {
             let _ = KillTimer(self.hwnd, ACTIVITY_TIMER_ID);
         }
     }
+
+    pub fn start_focus_timer(&self) {
+        unsafe {
+            let _ = SetTimer(self.hwnd, FOCUS_TIMER_ID, 1000, None);
+        }
+    }
+
+    pub fn stop_focus_timer(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, FOCUS_TIMER_ID);
+        }
+    }
+
+    pub fn start_notification_timer(&self, duration_ms: u32) {
+        unsafe {
+            let _ = SetTimer(self.hwnd, NOTIFICATION_TIMER_ID, duration_ms.max(1), None);
+        }
+    }
+
+    pub fn stop_notification_timer(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, NOTIFICATION_TIMER_ID);
+        }
+    }
 }
 
 pub trait NotchAppHandler {
@@ -255,8 +283,26 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_INPUT => {
-            if let Some((x, y)) = read_cursor_window_coords(hwnd, lparam) {
-                emit_event(hwnd, PlatformEvent::CursorMoved { x, y });
+            match read_raw_input(hwnd, lparam) {
+                Some(RawInputEvent::Mouse(x, y)) => {
+                    emit_event(hwnd, PlatformEvent::CursorMoved { x, y });
+                }
+                Some(RawInputEvent::CapsLockToggled(enabled)) => {
+                    emit_event(hwnd, PlatformEvent::CapsLockChanged(enabled));
+                }
+                None => {}
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            emit_event(hwnd, PlatformEvent::PointerDown { x, y });
+            let mut screen_pt = POINT::default();
+            if unsafe { GetCursorPos(&mut screen_pt) }.is_ok()
+                && unsafe { DragDetect(hwnd, screen_pt) }.as_bool()
+            {
+                emit_event(hwnd, PlatformEvent::DragOutRequested { x, y });
             }
             LRESULT(0)
         }
@@ -267,18 +313,31 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == OSD_TIMER_ID {
-                unsafe {
-                    let _ = KillTimer(hwnd, OSD_TIMER_ID);
+            match wparam.0 {
+                OSD_TIMER_ID => {
+                    unsafe { let _ = KillTimer(hwnd, OSD_TIMER_ID); }
+                    emit_event(hwnd, PlatformEvent::OsdExpired);
                 }
-                emit_event(hwnd, PlatformEvent::OsdExpired);
-            } else if wparam.0 == ACTIVITY_TIMER_ID {
-                unsafe {
-                    let _ = KillTimer(hwnd, ACTIVITY_TIMER_ID);
+                ACTIVITY_TIMER_ID => {
+                    unsafe { let _ = KillTimer(hwnd, ACTIVITY_TIMER_ID); }
+                    emit_event(hwnd, PlatformEvent::ActivityTick);
                 }
-                emit_event(hwnd, PlatformEvent::ActivityTick);
+                FOCUS_TIMER_ID => {
+                    emit_event(hwnd, PlatformEvent::TimerSecondTick);
+                }
+                NOTIFICATION_TIMER_ID => {
+                    unsafe { let _ = KillTimer(hwnd, NOTIFICATION_TIMER_ID); }
+                    emit_event(hwnd, PlatformEvent::NotificationExpired);
+                }
+                _ => {}
             }
             LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            if let Some(ev) = handle_power_broadcast(wparam.0, lparam.0) {
+                emit_event(hwnd, ev);
+            }
+            LRESULT(1)
         }
         WM_DPICHANGED => {
             let dpi = (wparam.0 & 0xFFFF) as u32;
