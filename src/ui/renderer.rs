@@ -41,9 +41,11 @@ use windows::core::{w, Interface, Result};
 
 use crate::core::events::PlaybackState;
 use crate::core::state::{
-    RgbaColor, ThemeConfig, UiSnapshot, CANVAS_MAX_WIDTH, TOP_PADDING, VISUALIZER_BARS,
+    ActivitySnapshot, RgbaColor, ScriptPillSnapshot, ThemeConfig, UiSnapshot, CANVAS_MAX_WIDTH,
+    TOP_PADDING, VISUALIZER_BARS,
 };
 use crate::ui::geometry::pill_rect_from_snapshot;
+use crate::ui::widgets::activity::status_color;
 use crate::ui::widgets::media::media_button_rects;
 
 const CAMERA_DOT_COLOR: RgbaColor = RgbaColor::from_rgb_u8(0x22, 0xC5, 0x5E);
@@ -322,7 +324,19 @@ impl Renderer {
             if !snapshot.hovered && snapshot.osd.active && snapshot.content_opacity > 0.01 {
                 self.draw_volume_osd(pill.x, pill.y, pill.width, pill.height, snapshot, theme);
             } else if snapshot.hovered && snapshot.content_opacity > 0.01 {
-                self.draw_expanded_media(pill, snapshot, theme);
+                if let Some(ref activity) = snapshot.activity {
+                    self.draw_expanded_activity(pill, activity, snapshot.content_opacity, theme);
+                } else {
+                    self.draw_expanded_media(pill, snapshot, theme);
+                }
+            } else if let Some(ref activity) = snapshot.activity {
+                if snapshot.content_opacity > 0.01 {
+                    self.draw_compact_activity(pill, activity, snapshot.content_opacity, theme);
+                }
+            } else if let Some(ref script) = snapshot.script_pill {
+                if snapshot.content_opacity > 0.01 {
+                    self.draw_script_pill(pill, script, snapshot.content_opacity, theme);
+                }
             } else if snapshot.playback == PlaybackState::Playing {
                 self.draw_compact_eq(pill.x, pill.y, pill.width, pill.height, snapshot);
             }
@@ -624,6 +638,233 @@ impl Renderer {
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
             }
+        }
+    }
+
+    unsafe fn draw_compact_activity(
+        &self,
+        pill: crate::ui::geometry::PillRect,
+        act: &ActivitySnapshot,
+        opacity: f32,
+        theme: &ThemeConfig,
+    ) {
+        let accent = status_color(act.status, act.accent, theme);
+        let cy = pill.y + pill.height * 0.5;
+        let dot = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: pill.x + 12.0,
+                top: cy - 4.0,
+                right: pill.x + 20.0,
+                bottom: cy + 4.0,
+            },
+            radiusX: 4.0,
+            radiusY: 4.0,
+        };
+        let label = if act.total_active > 1 {
+            format!("{} (+{})", act.title, act.total_active - 1)
+        } else {
+            act.title.clone()
+        };
+        let label_w: Vec<u16> = label.encode_utf16().collect();
+        let text_r = D2D_RECT_F {
+            left: pill.x + 26.0,
+            top: pill.y + 4.0,
+            right: pill.x + pill.width - 14.0,
+            bottom: pill.y + pill.height - 12.0,
+        };
+        unsafe {
+            self.dot_brush.SetColor(&to_d2d_color(accent, opacity));
+            self.d2d_context.FillRoundedRectangle(&dot, &self.dot_brush);
+            self.text_brush.SetColor(&to_d2d_color(theme.text, opacity));
+            self.d2d_context.DrawText(
+                &label_w,
+                &self.subtitle_format,
+                &text_r,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        if let Some(progress) = act.progress {
+            let track_x = pill.x + 14.0;
+            let track_w = (pill.width - 28.0).max(12.0);
+            let track_y = pill.y + pill.height - 9.0;
+            let track = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: track_x,
+                    top: track_y,
+                    right: track_x + track_w,
+                    bottom: track_y + 3.5,
+                },
+                radiusX: 1.75,
+                radiusY: 1.75,
+            };
+            let fill = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: track_x,
+                    top: track_y,
+                    right: track_x + track_w * progress.clamp(0.0, 1.0),
+                    bottom: track_y + 3.5,
+                },
+                radiusX: 1.75,
+                radiusY: 1.75,
+            };
+            unsafe {
+                self.d2d_context
+                    .FillRoundedRectangle(&track, &self.surface_brush);
+                self.d2d_context.FillRoundedRectangle(&fill, &self.dot_brush);
+            }
+        }
+    }
+
+    unsafe fn draw_expanded_activity(
+        &self,
+        pill: crate::ui::geometry::PillRect,
+        act: &ActivitySnapshot,
+        opacity: f32,
+        theme: &ThemeConfig,
+    ) {
+        let accent = status_color(act.status, act.accent, theme);
+        let badge = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: pill.x + 16.0,
+                top: pill.y + 18.0,
+                right: pill.x + 28.0,
+                bottom: pill.y + 30.0,
+            },
+            radiusX: 6.0,
+            radiusY: 6.0,
+        };
+        let header = if act.app.is_empty() {
+            act.title.clone()
+        } else {
+            format!("{} — {}", act.app, act.title)
+        };
+        let header_w: Vec<u16> = header.encode_utf16().collect();
+        let sub_text = if act.total_active > 1 {
+            format!("{}  (+{} queued)", act.subtitle, act.total_active - 1)
+        } else {
+            act.subtitle.clone()
+        };
+        let sub_w: Vec<u16> = sub_text.encode_utf16().collect();
+
+        let header_r = D2D_RECT_F {
+            left: pill.x + 36.0,
+            top: pill.y + 14.0,
+            right: pill.x + pill.width - 28.0,
+            bottom: pill.y + 36.0,
+        };
+        let sub_r = D2D_RECT_F {
+            left: pill.x + 36.0,
+            top: pill.y + 38.0,
+            right: pill.x + pill.width - 20.0,
+            bottom: pill.y + 58.0,
+        };
+
+        unsafe {
+            self.dot_brush.SetColor(&to_d2d_color(accent, opacity));
+            self.d2d_context.FillRoundedRectangle(&badge, &self.dot_brush);
+            self.text_brush.SetColor(&to_d2d_color(theme.text, opacity));
+            self.d2d_context.DrawText(
+                &header_w,
+                &self.title_format,
+                &header_r,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, opacity * 0.7));
+            self.d2d_context.DrawText(
+                &sub_w,
+                &self.subtitle_format,
+                &sub_r,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        if let Some(progress) = act.progress {
+            let track_x = pill.x + 18.0;
+            let track_w = (pill.width - 36.0).max(20.0);
+            let track_y = pill.y + pill.height - 18.0;
+            let track = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: track_x,
+                    top: track_y,
+                    right: track_x + track_w,
+                    bottom: track_y + 6.0,
+                },
+                radiusX: 3.0,
+                radiusY: 3.0,
+            };
+            let fill = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: track_x,
+                    top: track_y,
+                    right: track_x + track_w * progress.clamp(0.0, 1.0),
+                    bottom: track_y + 6.0,
+                },
+                radiusX: 3.0,
+                radiusY: 3.0,
+            };
+            unsafe {
+                self.d2d_context
+                    .FillRoundedRectangle(&track, &self.surface_brush);
+                self.d2d_context.FillRoundedRectangle(&fill, &self.dot_brush);
+            }
+        }
+    }
+
+    unsafe fn draw_script_pill(
+        &self,
+        pill: crate::ui::geometry::PillRect,
+        script: &ScriptPillSnapshot,
+        opacity: f32,
+        theme: &ThemeConfig,
+    ) {
+        let dot_color = if script.urgent {
+            RgbaColor::from_rgb_u8(0xEF, 0x44, 0x44)
+        } else {
+            theme.accent
+        };
+        let cy = pill.y + pill.height * 0.5;
+        let dot = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: pill.x + 12.0,
+                top: cy - 3.5,
+                right: pill.x + 19.0,
+                bottom: cy + 3.5,
+            },
+            radiusX: 3.5,
+            radiusY: 3.5,
+        };
+        let label = if script.icon.is_empty() {
+            script.text.clone()
+        } else {
+            format!("[{}] {}", script.icon, script.text)
+        };
+        let label_w: Vec<u16> = label.encode_utf16().collect();
+        let text_r = D2D_RECT_F {
+            left: pill.x + 25.0,
+            top: pill.y,
+            right: pill.x + pill.width - 14.0,
+            bottom: pill.y + pill.height,
+        };
+        unsafe {
+            self.dot_brush.SetColor(&to_d2d_color(dot_color, opacity));
+            self.d2d_context.FillRoundedRectangle(&dot, &self.dot_brush);
+            self.text_brush.SetColor(&to_d2d_color(theme.text, opacity));
+            self.d2d_context.DrawText(
+                &label_w,
+                &self.subtitle_format,
+                &text_r,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
         }
     }
 }
