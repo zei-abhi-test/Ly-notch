@@ -1,5 +1,7 @@
 use crate::core::config::NotchConfig;
-use crate::core::events::PlatformEvent;
+use crate::core::events::{MediaTrack, PlatformEvent, PlaybackState};
+
+pub const VISUALIZER_BARS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RgbaColor {
@@ -52,7 +54,47 @@ pub struct PillTarget {
     pub offset_x: f32,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaState {
+    pub track: Option<MediaTrack>,
+    pub playback: PlaybackState,
+    pub art_revision: u64,
+}
+
+impl Default for MediaState {
+    fn default() -> Self {
+        Self {
+            track: None,
+            playback: PlaybackState::Stopped,
+            art_revision: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VolumeOsdState {
+    pub active: bool,
+    pub level: f32,
+    pub muted: bool,
+}
+
+impl Default for VolumeOsdState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            level: 0.0,
+            muted: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrivacyState {
+    pub camera_active: bool,
+    pub mic_active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct UiSnapshot {
     pub width: f32,
     pub height: f32,
@@ -60,6 +102,35 @@ pub struct UiSnapshot {
     pub content_opacity: f32,
     pub offset_x: f32,
     pub hovered: bool,
+    pub title: String,
+    pub artist: String,
+    pub playback: PlaybackState,
+    pub has_track: bool,
+    pub art_revision: u64,
+    pub bars: [f32; VISUALIZER_BARS],
+    pub osd: VolumeOsdState,
+    pub privacy: PrivacyState,
+}
+
+impl Default for UiSnapshot {
+    fn default() -> Self {
+        Self {
+            width: 148.0,
+            height: 32.0,
+            corner_radius: 16.0,
+            content_opacity: 0.0,
+            offset_x: 0.0,
+            hovered: false,
+            title: String::new(),
+            artist: String::new(),
+            playback: PlaybackState::Stopped,
+            has_track: false,
+            art_revision: 0,
+            bars: [0.0; VISUALIZER_BARS],
+            osd: VolumeOsdState::default(),
+            privacy: PrivacyState::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +152,9 @@ pub struct NotchCore {
     pub should_exit: bool,
     pub config: NotchConfig,
     pub theme: ThemeConfig,
+    pub media: MediaState,
+    pub osd: VolumeOsdState,
+    pub privacy: PrivacyState,
 }
 
 impl Default for NotchCore {
@@ -94,23 +168,51 @@ impl Default for NotchCore {
             should_exit: false,
             config,
             theme,
+            media: MediaState::default(),
+            osd: VolumeOsdState::default(),
+            privacy: PrivacyState::default(),
         }
     }
 }
 
 impl NotchCore {
     pub fn target(&self) -> PillTarget {
-        if self.hovered && self.is_visible() {
+        if !self.is_visible() {
+            return PillTarget {
+                width: 148.0,
+                height: 32.0,
+                corner_radius: self.theme.corner_radius_idle,
+                content_opacity: 0.0,
+                offset_x: 0.0,
+            };
+        }
+
+        if self.hovered {
             PillTarget {
-                width: 340.0,
-                height: 76.0,
+                width: 360.0,
+                height: 96.0,
                 corner_radius: self.theme.corner_radius_expanded,
                 content_opacity: 1.0,
                 offset_x: 0.0,
             }
-        } else {
+        } else if self.osd.active {
             PillTarget {
-                width: 148.0,
+                width: 224.0,
+                height: 38.0,
+                corner_radius: 19.0,
+                content_opacity: 1.0,
+                offset_x: 0.0,
+            }
+        } else {
+            let extra_w = if self.media.playback == PlaybackState::Playing {
+                28.0
+            } else if self.privacy.camera_active || self.privacy.mic_active {
+                16.0
+            } else {
+                0.0
+            };
+            PillTarget {
+                width: 148.0 + extra_w,
                 height: 32.0,
                 corner_radius: self.theme.corner_radius_idle,
                 content_opacity: 0.0,
@@ -142,9 +244,60 @@ impl NotchCore {
         todo!("Implement hover state transition rule")
     }
 
+    pub fn apply_media_metadata(&mut self, track: Option<MediaTrack>) -> bool {
+        if self.media.track == track {
+            return false;
+        }
+        self.media.track = track;
+        self.media.art_revision = self.media.art_revision.wrapping_add(1);
+        true
+    }
+
+    pub fn apply_playback(&mut self, playback: PlaybackState) -> bool {
+        if self.media.playback == playback {
+            return false;
+        }
+        self.media.playback = playback;
+        true
+    }
+
+    pub fn apply_volume(&mut self, level: f32, muted: bool) {
+        self.osd = VolumeOsdState {
+            active: true,
+            level: level.clamp(0.0, 1.0),
+            muted,
+        };
+    }
+
+    pub fn clear_osd(&mut self) -> bool {
+        if !self.osd.active {
+            return false;
+        }
+        self.osd.active = false;
+        true
+    }
+
+    pub fn apply_privacy(&mut self, camera: bool, mic: bool) -> bool {
+        if self.privacy.camera_active == camera && self.privacy.mic_active == mic {
+            return false;
+        }
+        self.privacy.camera_active = camera;
+        self.privacy.mic_active = mic;
+        true
+    }
+
     pub fn apply_config(&mut self, config: NotchConfig) -> StateEffects {
         let was_visible = self.is_visible();
         self.theme = config.theme.to_theme_config();
+        if !config.modules.media {
+            self.media = MediaState::default();
+        }
+        if !config.modules.system_osd {
+            self.osd.active = false;
+        }
+        if !config.modules.privacy_dots {
+            self.privacy = PrivacyState::default();
+        }
         self.config = config;
         let now_visible = self.is_visible();
         if !now_visible {
