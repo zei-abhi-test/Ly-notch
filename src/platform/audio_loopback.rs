@@ -113,20 +113,26 @@ fn run_capture_loop(
 
     let audio_event = unsafe { CreateEventW(None, false, false, None)? };
     if let Err(err) = unsafe { audio_client.SetEventHandle(audio_event) } {
-        unsafe { let _ = CloseHandle(audio_event) };
+        unsafe {
+            let _ = CloseHandle(audio_event);
+        }
         return Err(err);
     }
 
     let capture: IAudioCaptureClient = match unsafe { audio_client.GetService() } {
         Ok(c) => c,
         Err(err) => {
-            unsafe { let _ = CloseHandle(audio_event) };
+            unsafe {
+                let _ = CloseHandle(audio_event);
+            }
             return Err(err);
         }
     };
 
     if let Err(err) = unsafe { audio_client.Start() } {
-        unsafe { let _ = CloseHandle(audio_event) };
+        unsafe {
+            let _ = CloseHandle(audio_event);
+        }
         return Err(err);
     }
 
@@ -211,13 +217,15 @@ fn drain_packets(
 }
 
 fn detect_float_format(format_ptr: *const WAVEFORMATEX) -> bool {
-    let wf = unsafe { *format_ptr };
-    if wf.wFormatTag == WAVE_FORMAT_IEEE_FLOAT {
+    let wf = unsafe { std::ptr::read_unaligned(format_ptr) };
+    let tag = wf.wFormatTag;
+    if tag == WAVE_FORMAT_IEEE_FLOAT {
         return true;
     }
-    if wf.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG {
-        let ext = unsafe { *(format_ptr as *const WAVEFORMATEXTENSIBLE) };
-        return ext.SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    if tag == WAVE_FORMAT_EXTENSIBLE_TAG {
+        let ext = unsafe { std::ptr::read_unaligned(format_ptr as *const WAVEFORMATEXTENSIBLE) };
+        let subformat = ext.SubFormat;
+        return subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
     }
     false
 }

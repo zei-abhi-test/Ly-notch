@@ -204,7 +204,7 @@ fn attach_current_session(
     *active = Some(ActiveSession {
         session,
         props_token,
-        playback_token,
+        playback_token: pb_token,
     });
 }
 
