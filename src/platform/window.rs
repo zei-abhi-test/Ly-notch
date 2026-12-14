@@ -1,17 +1,18 @@
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, MsgWaitForMultipleObjectsEx, PeekMessageW,
-    PostQuitMessage, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, TranslateMessage,
-    GWLP_USERDATA, GWL_EXSTYLE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_APP, WM_DESTROY,
-    WM_INPUT, WM_QUIT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    GetWindowLongPtrW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterClassExW,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE,
+    MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT, WM_QUIT, WM_RBUTTONUP, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{w, Result};
 
@@ -28,7 +29,7 @@ pub struct NotchWindow {
 }
 
 impl NotchWindow {
-    pub fn create(width: i32, height: i32) -> Result<Self> {
+    pub fn create(x: i32, y: i32, width: i32, height: i32) -> Result<Self> {
         let hinstance = unsafe { GetModuleHandleW(None)? };
         let class_name = w!("LY-NOTCH");
 
@@ -45,9 +46,6 @@ impl NotchWindow {
             RegisterClassExW(&wc);
         }
 
-        let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-        let pos_x = (screen_w - width) / 2;
-
         let ex_style = WS_EX_TOPMOST
             | WS_EX_TOOLWINDOW
             | WS_EX_NOACTIVATE
@@ -60,8 +58,8 @@ impl NotchWindow {
                 class_name,
                 w!("LY-NOTCH"),
                 WS_POPUP | WS_VISIBLE,
-                pos_x,
-                0,
+                x,
+                y,
                 width,
                 height,
                 None,
@@ -104,6 +102,27 @@ impl NotchWindow {
         }
     }
 
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
+            let _ = ShowWindow(self.hwnd, cmd);
+        }
+    }
+
+    pub fn reposition(&self, x: i32, y: i32, width: i32, height: i32) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
     pub fn close(&self) {
         unsafe {
             let _ = DestroyWindow(self.hwnd);
@@ -113,16 +132,22 @@ impl NotchWindow {
 
 pub trait NotchAppHandler {
     fn on_event(&mut self, event: PlatformEvent);
+    fn on_wake(&mut self);
     fn on_frame(&mut self, dt: f32) -> bool;
 }
 
 struct LoopBridge {
     handler: *mut c_void,
     dispatch: unsafe fn(*mut c_void, PlatformEvent),
+    wake: unsafe fn(*mut c_void),
 }
 
 unsafe fn dispatch_trampoline<H: NotchAppHandler>(ptr: *mut c_void, event: PlatformEvent) {
     unsafe { &mut *(ptr as *mut H) }.on_event(event);
+}
+
+unsafe fn wake_trampoline<H: NotchAppHandler>(ptr: *mut c_void) {
+    unsafe { &mut *(ptr as *mut H) }.on_wake();
 }
 
 pub fn run_event_loop<H: NotchAppHandler>(
@@ -133,6 +158,7 @@ pub fn run_event_loop<H: NotchAppHandler>(
     let mut bridge = LoopBridge {
         handler: (handler as *mut H) as *mut c_void,
         dispatch: dispatch_trampoline::<H>,
+        wake: wake_trampoline::<H>,
     };
     unsafe {
         SetWindowLongPtrW(
@@ -207,6 +233,23 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_DPICHANGED => {
+            let dpi = (wparam.0 & 0xFFFF) as u32;
+            let suggested = unsafe { &*(lparam.0 as *const RECT) };
+            emit_event(
+                hwnd,
+                PlatformEvent::DpiChanged {
+                    dpi,
+                    rect_x: suggested.left,
+                    rect_y: suggested.top,
+                },
+            );
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            emit_event(hwnd, PlatformEvent::MonitorLayoutChanged);
+            LRESULT(0)
+        }
         WM_APP_TRAY => {
             if (lparam.0 as u32) == WM_RBUTTONUP {
                 if let Some(event) = TrayIcon::show_context_menu(hwnd) {
@@ -215,7 +258,10 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
-        WM_APP_WAKE => LRESULT(0),
+        WM_APP_WAKE => {
+            emit_wake(hwnd);
+            LRESULT(0)
+        }
         WM_DESTROY => {
             unsafe {
                 PostQuitMessage(0);
@@ -234,5 +280,16 @@ fn emit_event(hwnd: HWND, event: PlatformEvent) {
     let bridge = unsafe { &mut *(ptr as *mut LoopBridge) };
     unsafe {
         (bridge.dispatch)(bridge.handler, event);
+    }
+}
+
+fn emit_wake(hwnd: HWND) {
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut c_void;
+    if ptr.is_null() {
+        return;
+    }
+    let bridge = unsafe { &mut *(ptr as *mut LoopBridge) };
+    unsafe {
+        (bridge.wake)(bridge.handler);
     }
 }

@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
     D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_OPTIONS,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1Device,
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1SolidColorBrush,
+    ID2D1DeviceContext, ID2D1Factory1, ID2D1Image, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -37,7 +37,7 @@ pub struct Renderer {
     d2d_context: ID2D1DeviceContext,
     swap_chain: IDXGISwapChain1,
     frame_waitable: HANDLE,
-    _target_bitmap: ID2D1Bitmap1,
+    target_bitmap: Option<ID2D1Bitmap1>,
     dcomp_device: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
     _dcomp_visual: IDCompositionVisual,
@@ -45,12 +45,19 @@ pub struct Renderer {
     border_brush: ID2D1SolidColorBrush,
     accent_brush: ID2D1SolidColorBrush,
     text_brush: ID2D1SolidColorBrush,
-    width: u32,
-    height: u32,
+    width_px: u32,
+    height_px: u32,
+    dpi: f32,
 }
 
 impl Renderer {
-    pub fn new(hwnd: HWND, width: u32, height: u32, theme: &ThemeConfig) -> Result<Self> {
+    pub fn new(
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        dpi: f32,
+        theme: &ThemeConfig,
+    ) -> Result<Self> {
         let mut d3d_device = None;
         unsafe {
             D3D11CreateDevice(
@@ -72,8 +79,8 @@ impl Renderer {
         let dxgi_factory: IDXGIFactory2 = unsafe { adapter.GetParent()? };
 
         let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: width,
-            Height: height,
+            Width: width_px.max(1),
+            Height: height_px.max(1),
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
             Stereo: false.into(),
             SampleDesc: DXGI_SAMPLE_DESC {
@@ -106,21 +113,10 @@ impl Renderer {
         let d2d_context =
             unsafe { d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
 
-        let surface: IDXGISurface = unsafe { swap_chain.GetBuffer(0)? };
-        let bitmap_props = D2D1_BITMAP_PROPERTIES1 {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-            colorContext: ManuallyDrop::new(None),
-        };
-        let target_bitmap =
-            unsafe { d2d_context.CreateBitmapFromDxgiSurface(&surface, Some(&bitmap_props))? };
+        let target_bitmap = create_target_bitmap(&d2d_context, &swap_chain, dpi)?;
         unsafe {
             d2d_context.SetTarget(&target_bitmap);
+            d2d_context.SetDpi(dpi, dpi);
         }
 
         let dcomp_device: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device)? };
@@ -144,7 +140,7 @@ impl Renderer {
             d2d_context,
             swap_chain,
             frame_waitable,
-            _target_bitmap: target_bitmap,
+            target_bitmap: Some(target_bitmap),
             dcomp_device,
             _dcomp_target: dcomp_target,
             _dcomp_visual: dcomp_visual,
@@ -152,8 +148,9 @@ impl Renderer {
             border_brush,
             accent_brush,
             text_brush,
-            width,
-            height,
+            width_px,
+            height_px,
+            dpi,
         })
     }
 
@@ -161,8 +158,49 @@ impl Renderer {
         self.frame_waitable
     }
 
+    pub fn resize_and_set_dpi(&mut self, width_px: u32, height_px: u32, dpi: f32) -> Result<()> {
+        let width_px = width_px.max(1);
+        let height_px = height_px.max(1);
+
+        if width_px == self.width_px && height_px == self.height_px {
+            if (dpi - self.dpi).abs() > f32::EPSILON {
+                self.dpi = dpi;
+                unsafe {
+                    self.d2d_context.SetDpi(dpi, dpi);
+                }
+            }
+            return Ok(());
+        }
+
+        unsafe {
+            self.d2d_context.SetTarget(None::<&ID2D1Image>);
+        }
+        self.target_bitmap = None;
+
+        unsafe {
+            self.swap_chain.ResizeBuffers(
+                2,
+                width_px,
+                height_px,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+            )?;
+        }
+
+        let bitmap = create_target_bitmap(&self.d2d_context, &self.swap_chain, dpi)?;
+        unsafe {
+            self.d2d_context.SetTarget(&bitmap);
+            self.d2d_context.SetDpi(dpi, dpi);
+        }
+
+        self.target_bitmap = Some(bitmap);
+        self.width_px = width_px;
+        self.height_px = height_px;
+        self.dpi = dpi;
+        Ok(())
+    }
+
     pub fn render(&mut self, snapshot: &UiSnapshot, theme: &ThemeConfig) -> Result<()> {
-        let _ = (self.width, self.height);
         let pill = pill_rect_from_snapshot(snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
 
         let rounded = D2D1_ROUNDED_RECT {
@@ -245,6 +283,25 @@ impl Drop for Renderer {
             }
         }
     }
+}
+
+fn create_target_bitmap(
+    ctx: &ID2D1DeviceContext,
+    swap_chain: &IDXGISwapChain1,
+    dpi: f32,
+) -> Result<ID2D1Bitmap1> {
+    let surface: IDXGISurface = unsafe { swap_chain.GetBuffer(0)? };
+    let bitmap_props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: dpi,
+        dpiY: dpi,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        colorContext: ManuallyDrop::new(None),
+    };
+    unsafe { ctx.CreateBitmapFromDxgiSurface(&surface, Some(&bitmap_props)) }
 }
 
 fn create_brush(ctx: &ID2D1DeviceContext, color: RgbaColor) -> Result<ID2D1SolidColorBrush> {
