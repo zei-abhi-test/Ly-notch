@@ -16,6 +16,7 @@ use crate::core::events::PlatformEvent;
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
 
 const TRAY_UID: u32 = 1;
+const CMD_TIMER: u32 = 1000;
 const CMD_RELOAD: u32 = 1001;
 const CMD_EXIT: u32 = 1002;
 
@@ -55,6 +56,12 @@ impl TrayIcon {
                 return None;
             };
 
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_TIMER as usize,
+                w!("Toggle Focus Timer (25m)"),
+            );
             let _ = AppendMenuW(menu, MF_STRING, CMD_RELOAD as usize, w!("Reload Config"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, w!("Exit"));
 
@@ -75,6 +82,7 @@ impl TrayIcon {
             let _ = DestroyMenu(menu);
 
             match cmd.0 as u32 {
+                CMD_TIMER => Some(PlatformEvent::TrayToggleTimerRequested),
                 CMD_RELOAD => Some(PlatformEvent::TrayReloadRequested),
                 CMD_EXIT => Some(PlatformEvent::TrayExitRequested),
                 _ => None,
