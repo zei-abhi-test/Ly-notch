@@ -79,16 +79,58 @@ impl ActivityQueue {
     ///   `expires_at_ms = payload.ttl_ms.map(|ttl| now_ms.saturating_add(ttl))`,
     ///   and set `updated_at_ms = now_ms`.
     pub fn upsert(&mut self, payload: LiveActivityPayload, now_ms: u64) {
-        let _ = (payload, now_ms);
-        todo!("Implement Live Activity upsert and dismiss handling")
+        if payload.status == ActivityStatus::Dismiss {
+            self.items.retain(|item| item.id != payload.id);
+            return;
+        }
+
+        let expires_at_ms = payload.ttl_ms.map(|ttl| now_ms.saturating_add(ttl));
+        let progress = payload.progress.map(|p| p.clamp(0.0, 1.0));
+
+        if let Some(existing) = self.items.iter_mut().find(|item| item.id == payload.id) {
+            existing.app = payload.app;
+            existing.title = payload.title;
+            existing.subtitle = payload.subtitle;
+            existing.status = payload.status;
+            existing.progress = progress;
+            existing.accent = payload.accent;
+            existing.expires_at_ms = expires_at_ms;
+            existing.updated_at_ms = now_ms;
+            return;
+        }
+
+        if self.items.len() >= 64 {
+            if let Some((drop_idx, _)) = self
+                .items
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, item)| (priority_rank(item.status), item.updated_at_ms))
+            {
+                self.items.swap_remove(drop_idx);
+            }
+        }
+
+        self.items.push(LiveActivity {
+            id: payload.id,
+            app: payload.app,
+            title: payload.title,
+            subtitle: payload.subtitle,
+            status: payload.status,
+            progress,
+            accent: payload.accent,
+            expires_at_ms,
+            updated_at_ms: now_ms,
+        });
     }
 
     /// Remove all activities whose `expires_at_ms` is `Some(exp)` with `exp <= now_ms`.
     ///
     /// Returns `true` if at least one activity was removed.
     pub fn purge_expired(&mut self, now_ms: u64) -> bool {
-        let _ = now_ms;
-        todo!("Implement TTL expiration pruning for ActivityQueue")
+        let before = self.items.len();
+        self.items
+            .retain(|item| item.expires_at_ms.is_none_or(|exp| exp > now_ms));
+        self.items.len() != before
     }
 
     /// Select the highest-priority active activity.
@@ -96,14 +138,29 @@ impl ActivityQueue {
     /// Priority order: `NeedsAttention > Error > Running > Success`.
     /// Tie-break equal priorities by most recent `updated_at_ms`.
     pub fn active_primary(&self) -> Option<&LiveActivity> {
-        todo!("Implement priority selection for concurrent Live Activities")
+        self.items
+            .iter()
+            .max_by_key(|item| (priority_rank(item.status), item.updated_at_ms))
     }
 
     /// Return milliseconds until the earliest pending expiration (`expires_at_ms > now_ms`),
     /// or `0` if an item is already expired, or `None` if no items have a TTL.
     pub fn next_expiry_ms(&self, now_ms: u64) -> Option<u64> {
-        let _ = now_ms;
-        todo!("Implement next TTL deadline calculation")
+        self.items
+            .iter()
+            .filter_map(|item| item.expires_at_ms)
+            .map(|exp| exp.saturating_sub(now_ms))
+            .min()
+    }
+}
+
+fn priority_rank(status: ActivityStatus) -> u8 {
+    match status {
+        ActivityStatus::NeedsAttention => 4,
+        ActivityStatus::Error => 3,
+        ActivityStatus::Running => 2,
+        ActivityStatus::Success => 1,
+        ActivityStatus::Dismiss => 0,
     }
 }
 
