@@ -5,16 +5,18 @@ mod platform;
 mod ui;
 
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::core::Result;
 
-use crate::core::config::NotchConfig;
-use crate::core::events::PlatformEvent;
+use crate::core::config::{diff_modules, ModuleKind, NotchConfig};
+use crate::core::events::{PlatformEvent, PlaybackState};
 use crate::core::state::{
-    NotchCore, StateEffects, CANVAS_MAX_HEIGHT, CANVAS_MAX_WIDTH, TOP_PADDING,
+    NotchCore, StateEffects, UiSnapshot, CANVAS_MAX_HEIGHT, CANVAS_MAX_WIDTH, TOP_PADDING,
 };
+use crate::platform::audio_loopback::AudioLoopbackMonitor;
 use crate::platform::config_watcher::{
     default_config_path, ensure_and_load_config, ConfigWatcher,
 };
@@ -22,10 +24,16 @@ use crate::platform::display::{
     compute_notch_window_rect, enable_per_monitor_dpi_v2, select_target_monitor,
 };
 use crate::platform::fullscreen::FullscreenWatcher;
+use crate::platform::media_smtc::SmtcMonitor;
+use crate::platform::privacy::PrivacyMonitor;
+use crate::platform::volume_osd::VolumeOsdMonitor;
 use crate::platform::window::{run_event_loop, NotchAppHandler, NotchWindow};
 use crate::ui::geometry::{hit_test_pill, pill_rect_from_snapshot};
 use crate::ui::renderer::Renderer;
 use crate::ui::spring::{NotchSprings, SpringParams};
+use crate::ui::widgets::media::{hit_test_media_controls, AudioVisualizer};
+
+const OSD_TIMEOUT_MS: u32 = 2200;
 
 struct ComGuard;
 
@@ -46,18 +54,83 @@ impl Drop for ComGuard {
     }
 }
 
+struct ModuleHandles {
+    smtc: Option<SmtcMonitor>,
+    loopback: Option<AudioLoopbackMonitor>,
+    volume_osd: Option<VolumeOsdMonitor>,
+    privacy: Option<PrivacyMonitor>,
+}
+
+impl ModuleHandles {
+    fn init_enabled(cfg: &NotchConfig, hwnd: HWND, tx: &Sender<PlatformEvent>) -> Self {
+        Self {
+            smtc: cfg.modules.media.then(|| SmtcMonitor::start(hwnd, tx.clone())),
+            loopback: None,
+            volume_osd: cfg
+                .modules
+                .system_osd
+                .then(|| VolumeOsdMonitor::start(hwnd, tx.clone()).ok())
+                .flatten(),
+            privacy: cfg
+                .modules
+                .privacy_dots
+                .then(|| PrivacyMonitor::start(hwnd, tx.clone()).ok())
+                .flatten(),
+        }
+    }
+
+    fn sync_loopback(&mut self, cfg: &NotchConfig, playback: PlaybackState, hwnd: HWND, tx: &Sender<PlatformEvent>) {
+        let should_run = cfg.modules.media
+            && cfg.modules.visualizer
+            && playback == PlaybackState::Playing;
+
+        if should_run && self.loopback.is_none() {
+            self.loopback = AudioLoopbackMonitor::start(hwnd, tx.clone()).ok();
+        } else if !should_run && self.loopback.is_some() {
+            self.loopback = None;
+        }
+    }
+}
+
 struct AppState<'a> {
     core: NotchCore,
     springs: NotchSprings,
     spring_params: SpringParams,
+    visualizer: AudioVisualizer,
     renderer: Renderer,
     window: &'a NotchWindow,
     fullscreen_watcher: &'a FullscreenWatcher,
+    modules: ModuleHandles,
     config_path: PathBuf,
+    bg_tx: Sender<PlatformEvent>,
     bg_rx: Receiver<PlatformEvent>,
 }
 
 impl<'a> AppState<'a> {
+    fn make_snapshot(&self) -> UiSnapshot {
+        let base = self.springs.snapshot(self.core.hovered);
+        let (title, artist, has_track) = match &self.core.media.track {
+            Some(t) => (t.title.clone(), t.artist.clone(), true),
+            None => (String::new(), String::new(), false),
+        };
+        UiSnapshot {
+            width: base.width,
+            height: base.height,
+            corner_radius: base.corner_radius,
+            content_opacity: base.content_opacity,
+            offset_x: base.offset_x,
+            hovered: base.hovered,
+            title,
+            artist,
+            playback: self.core.media.playback,
+            has_track,
+            art_revision: self.core.media.art_revision,
+            bars: self.visualizer.bars,
+            osd: self.core.osd,
+            privacy: self.core.privacy,
+        }
+    }
+
     fn apply_state_effects(&mut self, effects: StateEffects) {
         if effects.visibility_changed {
             self.window.set_visible(effects.visible);
@@ -71,7 +144,7 @@ impl<'a> AppState<'a> {
         }
 
         if effects.visible && (effects.visibility_changed || effects.targets_changed) {
-            let snapshot = self.springs.snapshot(self.core.hovered);
+            let snapshot = self.make_snapshot();
             let _ = self.renderer.render(&snapshot, &self.core.theme);
         }
     }
@@ -94,7 +167,7 @@ impl<'a> AppState<'a> {
         self.fullscreen_watcher
             .set_target_monitor(monitor.handle, monitor.rect);
         if self.core.is_visible() {
-            let snapshot = self.springs.snapshot(self.core.hovered);
+            let snapshot = self.make_snapshot();
             let _ = self.renderer.render(&snapshot, &self.core.theme);
         }
     }
@@ -103,6 +176,47 @@ impl<'a> AppState<'a> {
         let Some(new_cfg) = ensure_and_load_config(&self.config_path) else {
             return;
         };
+
+        let diff = diff_modules(&self.core.config.modules, &new_cfg.modules);
+        for kind in diff.disabled {
+            match kind {
+                ModuleKind::Media => {
+                    self.modules.smtc = None;
+                    self.modules.loopback = None;
+                    self.visualizer.set_stopped();
+                    self.renderer.update_album_art(None, self.core.media.art_revision + 1);
+                }
+                ModuleKind::Visualizer => {
+                    self.modules.loopback = None;
+                    self.visualizer.set_stopped();
+                }
+                ModuleKind::SystemOsd => {
+                    self.modules.volume_osd = None;
+                    self.window.stop_osd_timer();
+                }
+                ModuleKind::PrivacyDots => {
+                    self.modules.privacy = None;
+                }
+                _ => {}
+            }
+        }
+        for kind in diff.enabled {
+            match kind {
+                ModuleKind::Media => {
+                    self.modules.smtc = Some(SmtcMonitor::start(self.window.hwnd, self.bg_tx.clone()));
+                }
+                ModuleKind::SystemOsd => {
+                    self.modules.volume_osd =
+                        VolumeOsdMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
+                }
+                ModuleKind::PrivacyDots => {
+                    self.modules.privacy =
+                        PrivacyMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
+                }
+                _ => {}
+            }
+        }
+
         self.spring_params = SpringParams {
             stiffness: new_cfg.physics.stiffness,
             damping: new_cfg.physics.damping,
@@ -112,6 +226,12 @@ impl<'a> AppState<'a> {
             || new_cfg.general.top_margin != self.core.config.general.top_margin;
 
         let effects = self.core.apply_config(new_cfg);
+        self.modules.sync_loopback(
+            &self.core.config,
+            self.core.media.playback,
+            self.window.hwnd,
+            &self.bg_tx,
+        );
         self.apply_state_effects(effects);
 
         if monitor_changed {
@@ -129,13 +249,27 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 }
                 let logical_x = x / self.core.dpi_scale.max(0.5);
                 let logical_y = y / self.core.dpi_scale.max(0.5);
-                let snapshot = self.springs.snapshot(self.core.hovered);
+                let snapshot = self.make_snapshot();
                 let pill = pill_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
                 let inside = hit_test_pill(logical_x, logical_y, pill);
 
                 self.window.set_click_through(!inside);
                 let effects = self.core.apply_hover(inside);
                 self.apply_state_effects(effects);
+            }
+            PlatformEvent::PointerClicked { x, y } => {
+                if !self.core.hovered || !self.core.is_visible() {
+                    return;
+                }
+                let logical_x = x / self.core.dpi_scale.max(0.5);
+                let logical_y = y / self.core.dpi_scale.max(0.5);
+                let snapshot = self.make_snapshot();
+                let pill = pill_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
+                if let Some(action) = hit_test_media_controls(logical_x, logical_y, pill) {
+                    if let Some(ref smtc) = self.modules.smtc {
+                        smtc.send_control(action);
+                    }
+                }
             }
             PlatformEvent::FullscreenChanged(is_fs) => {
                 let effects = self.core.apply_fullscreen(is_fs);
@@ -155,7 +289,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
                     .renderer
                     .resize_and_set_dpi(phys_w as u32, phys_h as u32, dpi as f32);
                 if self.core.is_visible() {
-                    let snapshot = self.springs.snapshot(self.core.hovered);
+                    let snapshot = self.make_snapshot();
                     let _ = self.renderer.render(&snapshot, &self.core.theme);
                 }
             }
@@ -164,6 +298,77 @@ impl<'a> NotchAppHandler for AppState<'a> {
             }
             PlatformEvent::ConfigFileChanged | PlatformEvent::TrayReloadRequested => {
                 self.reload_config();
+            }
+            PlatformEvent::MediaMetadataUpdated(track) => {
+                if self.core.apply_media_metadata(track) {
+                    let bytes = self
+                        .core
+                        .media
+                        .track
+                        .as_ref()
+                        .and_then(|t| t.album_art.as_deref());
+                    self.renderer
+                        .update_album_art(bytes, self.core.media.art_revision);
+                    self.springs.set_targets(self.core.target());
+                    if self.core.is_visible() {
+                        let snapshot = self.make_snapshot();
+                        let _ = self.renderer.render(&snapshot, &self.core.theme);
+                    }
+                }
+            }
+            PlatformEvent::MediaPlaybackChanged(playback) => {
+                if self.core.apply_playback(playback) {
+                    self.modules.sync_loopback(
+                        &self.core.config,
+                        playback,
+                        self.window.hwnd,
+                        &self.bg_tx,
+                    );
+                    if playback != PlaybackState::Playing {
+                        self.visualizer.set_stopped();
+                    }
+                    self.springs.set_targets(self.core.target());
+                    if self.core.is_visible() {
+                        let snapshot = self.make_snapshot();
+                        let _ = self.renderer.render(&snapshot, &self.core.theme);
+                    }
+                }
+            }
+            PlatformEvent::AudioPcmFrame {
+                samples,
+                sample_rate,
+            } => {
+                if self.core.config.modules.visualizer
+                    && self.core.media.playback == PlaybackState::Playing
+                {
+                    self.visualizer.push_pcm_samples(&samples, sample_rate);
+                }
+            }
+            PlatformEvent::VolumeChanged { level, muted } => {
+                if !self.core.config.modules.system_osd {
+                    return;
+                }
+                self.core.apply_volume(level, muted);
+                self.window.start_osd_timer(OSD_TIMEOUT_MS);
+                self.springs.set_targets(self.core.target());
+                if self.core.is_visible() {
+                    let snapshot = self.make_snapshot();
+                    let _ = self.renderer.render(&snapshot, &self.core.theme);
+                }
+            }
+            PlatformEvent::OsdExpired => {
+                if self.core.clear_osd() {
+                    self.springs.set_targets(self.core.target());
+                }
+            }
+            PlatformEvent::PrivacyChanged { camera, mic } => {
+                if self.core.apply_privacy(camera, mic) {
+                    self.springs.set_targets(self.core.target());
+                    if self.core.is_visible() {
+                        let snapshot = self.make_snapshot();
+                        let _ = self.renderer.render(&snapshot, &self.core.theme);
+                    }
+                }
             }
             PlatformEvent::TrayExitRequested => {
                 self.core.handle_event(event);
@@ -186,13 +391,14 @@ impl<'a> NotchAppHandler for AppState<'a> {
         }
 
         if dt <= 0.0 {
-            return self.springs.any_active();
+            return self.springs.any_active() || self.visualizer.is_active();
         }
 
         self.springs.step_all(self.spring_params, dt);
-        let snapshot = self.springs.snapshot(self.core.hovered);
+        let vis_active = self.visualizer.step_bars(dt);
+        let snapshot = self.make_snapshot();
         let _ = self.renderer.render(&snapshot, &self.core.theme);
-        self.springs.any_active()
+        self.springs.any_active() || vis_active
     }
 }
 
@@ -235,10 +441,27 @@ fn main() -> Result<()> {
     let (bg_tx, bg_rx) = mpsc::channel();
     let fullscreen_watcher =
         FullscreenWatcher::install(window.hwnd, monitor.handle, monitor.rect, bg_tx.clone());
-    let _config_watcher = ConfigWatcher::start(&config_path, window.hwnd, bg_tx)?;
+    let _config_watcher = ConfigWatcher::start(&config_path, window.hwnd, bg_tx.clone())?;
+    let modules = ModuleHandles::init_enabled(&core.config, window.hwnd, &bg_tx);
 
     let springs = NotchSprings::from_core(&core);
-    let initial_snapshot = springs.snapshot(core.hovered);
+    let visualizer = AudioVisualizer::default();
+    let initial_snapshot = UiSnapshot {
+        width: springs.width.value,
+        height: springs.height.value,
+        corner_radius: springs.corner_radius.value,
+        content_opacity: springs.content_opacity.value.clamp(0.0, 1.0),
+        offset_x: springs.offset_x.value,
+        hovered: core.hovered,
+        title: String::new(),
+        artist: String::new(),
+        playback: core.media.playback,
+        has_track: false,
+        art_revision: 0,
+        bars: visualizer.bars,
+        osd: core.osd,
+        privacy: core.privacy,
+    };
     renderer.render(&initial_snapshot, &core.theme)?;
 
     let frame_waitable = renderer.frame_waitable();
@@ -246,10 +469,13 @@ fn main() -> Result<()> {
         core,
         springs,
         spring_params,
+        visualizer,
         renderer,
         window: &window,
         fullscreen_watcher: &fullscreen_watcher,
+        modules,
         config_path,
+        bg_tx,
         bg_rx,
     };
 

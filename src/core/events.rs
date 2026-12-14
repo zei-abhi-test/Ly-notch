@@ -1,6 +1,28 @@
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackState {
+    Stopped,
+    Playing,
+    Paused,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaTrack {
+    pub title: String,
+    pub artist: String,
+    pub album_art: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaControlAction {
+    TogglePlayPause,
+    Next,
+    Previous,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum PlatformEvent {
     CursorMoved { x: f32, y: f32 },
+    PointerClicked { x: f32, y: f32 },
     FullscreenChanged(bool),
     DpiChanged {
         dpi: u32,
@@ -9,6 +31,21 @@ pub enum PlatformEvent {
     },
     MonitorLayoutChanged,
     ConfigFileChanged,
+    MediaMetadataUpdated(Option<MediaTrack>),
+    MediaPlaybackChanged(PlaybackState),
+    AudioPcmFrame {
+        samples: Vec<f32>,
+        sample_rate: u32,
+    },
+    VolumeChanged {
+        level: f32,
+        muted: bool,
+    },
+    PrivacyChanged {
+        camera: bool,
+        mic: bool,
+    },
+    OsdExpired,
     TrayReloadRequested,
     TrayExitRequested,
 }

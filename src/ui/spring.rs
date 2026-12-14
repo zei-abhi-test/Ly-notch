@@ -110,6 +110,7 @@ impl NotchSprings {
             content_opacity: self.content_opacity.value.clamp(0.0, 1.0),
             offset_x: self.offset_x.value,
             hovered,
+            ..UiSnapshot::default()
         }
     }
 }

@@ -6,9 +6,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_OPTIONS,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1Device,
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1Image, ID2D1SolidColorBrush,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1Image, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -16,6 +17,12 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_REGULAR,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -25,16 +32,34 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
-use windows::core::{Interface, Result};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICConvertBitmapSource, WICDecodeMetadataCacheOnLoad,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::core::{w, Interface, Result};
 
-use crate::core::state::{RgbaColor, ThemeConfig, UiSnapshot, CANVAS_MAX_WIDTH, TOP_PADDING};
+use crate::core::events::PlaybackState;
+use crate::core::state::{
+    RgbaColor, ThemeConfig, UiSnapshot, CANVAS_MAX_WIDTH, TOP_PADDING, VISUALIZER_BARS,
+};
 use crate::ui::geometry::pill_rect_from_snapshot;
+use crate::ui::widgets::media::media_button_rects;
+
+const CAMERA_DOT_COLOR: RgbaColor = RgbaColor::from_rgb_u8(0x22, 0xC5, 0x5E);
+const MIC_DOT_COLOR: RgbaColor = RgbaColor::from_rgb_u8(0xF9, 0x73, 0x16);
 
 pub struct Renderer {
     _d3d_device: ID3D11Device,
     _d2d_factory: ID2D1Factory1,
     _d2d_device: ID2D1Device,
     d2d_context: ID2D1DeviceContext,
+    _dwrite_factory: IDWriteFactory,
+    title_format: IDWriteTextFormat,
+    subtitle_format: IDWriteTextFormat,
+    wic_factory: IWICImagingFactory,
+    album_bitmap: Option<ID2D1Bitmap1>,
+    last_art_revision: u64,
     swap_chain: IDXGISwapChain1,
     frame_waitable: HANDLE,
     target_bitmap: Option<ID2D1Bitmap1>,
@@ -45,6 +70,8 @@ pub struct Renderer {
     border_brush: ID2D1SolidColorBrush,
     accent_brush: ID2D1SolidColorBrush,
     text_brush: ID2D1SolidColorBrush,
+    surface_brush: ID2D1SolidColorBrush,
+    dot_brush: ID2D1SolidColorBrush,
     width_px: u32,
     height_px: u32,
     dpi: f32,
@@ -113,6 +140,42 @@ impl Renderer {
         let d2d_context =
             unsafe { d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)? };
 
+        let dwrite_factory: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let title_format = unsafe {
+            let fmt = dwrite_factory.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                13.0,
+                w!("en-US"),
+            )?;
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            fmt
+        };
+        let subtitle_format = unsafe {
+            let fmt = dwrite_factory.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_REGULAR,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                11.0,
+                w!("en-US"),
+            )?;
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            fmt
+        };
+
+        let wic_factory: IWICImagingFactory =
+            unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+
         let target_bitmap = create_target_bitmap(&d2d_context, &swap_chain, dpi)?;
         unsafe {
             d2d_context.SetTarget(&target_bitmap);
@@ -132,12 +195,20 @@ impl Renderer {
         let border_brush = create_brush(&d2d_context, theme.surface)?;
         let accent_brush = create_brush(&d2d_context, theme.accent)?;
         let text_brush = create_brush(&d2d_context, theme.text)?;
+        let surface_brush = create_brush(&d2d_context, theme.surface)?;
+        let dot_brush = create_brush(&d2d_context, CAMERA_DOT_COLOR)?;
 
         Ok(Self {
             _d3d_device: d3d_device,
             _d2d_factory: d2d_factory,
             _d2d_device: d2d_device,
             d2d_context,
+            _dwrite_factory: dwrite_factory,
+            title_format,
+            subtitle_format,
+            wic_factory,
+            album_bitmap: None,
+            last_art_revision: 0,
             swap_chain,
             frame_waitable,
             target_bitmap: Some(target_bitmap),
@@ -148,6 +219,8 @@ impl Renderer {
             border_brush,
             accent_brush,
             text_brush,
+            surface_brush,
+            dot_brush,
             width_px,
             height_px,
             dpi,
@@ -156,6 +229,14 @@ impl Renderer {
 
     pub fn frame_waitable(&self) -> HANDLE {
         self.frame_waitable
+    }
+
+    pub fn update_album_art(&mut self, bytes: Option<&[u8]>, revision: u64) {
+        if revision == self.last_art_revision {
+            return;
+        }
+        self.last_art_revision = revision;
+        self.album_bitmap = bytes.and_then(|raw| decode_wic_bitmap(&self.wic_factory, &self.d2d_context, raw));
     }
 
     pub fn resize_and_set_dpi(&mut self, width_px: u32, height_px: u32, dpi: f32) -> Result<()> {
@@ -218,9 +299,11 @@ impl Renderer {
             self.bg_brush.SetColor(&to_d2d_color(theme.background, 0.96));
             self.border_brush.SetColor(&to_d2d_color(theme.surface, 1.0));
             self.accent_brush
-                .SetColor(&to_d2d_color(theme.accent, snapshot.content_opacity));
+                .SetColor(&to_d2d_color(theme.accent, snapshot.content_opacity.max(0.85)));
             self.text_brush
                 .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+            self.surface_brush
+                .SetColor(&to_d2d_color(theme.surface, snapshot.content_opacity.max(0.8)));
 
             self.d2d_context.BeginDraw();
             self.d2d_context.Clear(Some(&D2D1_COLOR_F {
@@ -234,36 +317,14 @@ impl Renderer {
             self.d2d_context
                 .DrawRoundedRectangle(&rounded, &self.border_brush, 1.0, None);
 
-            if snapshot.content_opacity > 0.01 {
-                let bar_w = (pill.width - 40.0).max(0.0);
-                let bar_h = 6.0;
-                let bar_x = pill.x + 20.0;
-                let bar_y = pill.y + pill.height - 18.0;
-                let accent_bar = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: bar_x,
-                        top: bar_y,
-                        right: bar_x + bar_w * 0.45,
-                        bottom: bar_y + bar_h,
-                    },
-                    radiusX: 3.0,
-                    radiusY: 3.0,
-                };
-                self.d2d_context
-                    .FillRoundedRectangle(&accent_bar, &self.accent_brush);
+            self.draw_privacy_dots(pill.x, pill.y, pill.width, pill.height, snapshot);
 
-                let dot_rect = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: pill.x + 20.0,
-                        top: pill.y + 18.0,
-                        right: pill.x + 28.0,
-                        bottom: pill.y + 26.0,
-                    },
-                    radiusX: 4.0,
-                    radiusY: 4.0,
-                };
-                self.d2d_context
-                    .FillRoundedRectangle(&dot_rect, &self.text_brush);
+            if !snapshot.hovered && snapshot.osd.active && snapshot.content_opacity > 0.01 {
+                self.draw_volume_osd(pill.x, pill.y, pill.width, pill.height, snapshot, theme);
+            } else if snapshot.hovered && snapshot.content_opacity > 0.01 {
+                self.draw_expanded_media(pill, snapshot, theme);
+            } else if snapshot.playback == PlaybackState::Playing {
+                self.draw_compact_eq(pill.x, pill.y, pill.width, pill.height, snapshot);
             }
 
             self.d2d_context.EndDraw(None, None)?;
@@ -272,6 +333,298 @@ impl Renderer {
         }
 
         Ok(())
+    }
+
+    unsafe fn draw_privacy_dots(
+        &self,
+        px: f32,
+        py: f32,
+        pw: f32,
+        ph: f32,
+        snapshot: &UiSnapshot,
+    ) {
+        let mut right = px + pw - 12.0;
+        let cy = py + if snapshot.hovered { 16.0 } else { ph * 0.5 };
+        if snapshot.privacy.mic_active {
+            unsafe {
+                self.dot_brush.SetColor(&to_d2d_color(MIC_DOT_COLOR, 1.0));
+                let dot = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: right - 6.0,
+                        top: cy - 3.0,
+                        right,
+                        bottom: cy + 3.0,
+                    },
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                };
+                self.d2d_context.FillRoundedRectangle(&dot, &self.dot_brush);
+            }
+            right -= 10.0;
+        }
+        if snapshot.privacy.camera_active {
+            unsafe {
+                self.dot_brush.SetColor(&to_d2d_color(CAMERA_DOT_COLOR, 1.0));
+                let dot = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: right - 6.0,
+                        top: cy - 3.0,
+                        right,
+                        bottom: cy + 3.0,
+                    },
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                };
+                self.d2d_context.FillRoundedRectangle(&dot, &self.dot_brush);
+            }
+        }
+    }
+
+    unsafe fn draw_compact_eq(&self, px: f32, py: f32, _pw: f32, ph: f32, snapshot: &UiSnapshot) {
+        let base_x = px + 14.0;
+        let cy = py + ph * 0.5;
+        for (i, &val) in snapshot.bars.iter().take(4).enumerate() {
+            let h = (4.0 + val * 14.0).min(18.0);
+            let x = base_x + (i as f32) * 4.5;
+            let bar = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: x,
+                    top: cy - h * 0.5,
+                    right: x + 2.5,
+                    bottom: cy + h * 0.5,
+                },
+                radiusX: 1.25,
+                radiusY: 1.25,
+            };
+            unsafe {
+                self.d2d_context.FillRoundedRectangle(&bar, &self.accent_brush);
+            }
+        }
+    }
+
+    unsafe fn draw_volume_osd(
+        &self,
+        px: f32,
+        py: f32,
+        pw: f32,
+        ph: f32,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+    ) {
+        let label = if snapshot.osd.muted {
+            "MUTED".to_string()
+        } else {
+            format!("{}%", (snapshot.osd.level * 100.0).round() as u32)
+        };
+        let label_w: Vec<u16> = label.encode_utf16().collect();
+        let text_rect = D2D_RECT_F {
+            left: px + 14.0,
+            top: py,
+            right: px + 76.0,
+            bottom: py + ph,
+        };
+        unsafe {
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+            self.d2d_context.DrawText(
+                &label_w,
+                &self.subtitle_format,
+                &text_rect,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        let track_x = px + 80.0;
+        let track_w = (pw - 96.0).max(20.0);
+        let track_y = py + ph * 0.5 - 3.0;
+        let track = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: track_x,
+                top: track_y,
+                right: track_x + track_w,
+                bottom: track_y + 6.0,
+            },
+            radiusX: 3.0,
+            radiusY: 3.0,
+        };
+        unsafe {
+            self.d2d_context
+                .FillRoundedRectangle(&track, &self.surface_brush);
+        }
+
+        if !snapshot.osd.muted && snapshot.osd.level > 0.01 {
+            let fill = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: track_x,
+                    top: track_y,
+                    right: track_x + track_w * snapshot.osd.level.clamp(0.0, 1.0),
+                    bottom: track_y + 6.0,
+                },
+                radiusX: 3.0,
+                radiusY: 3.0,
+            };
+            unsafe {
+                self.d2d_context
+                    .FillRoundedRectangle(&fill, &self.accent_brush);
+            }
+        }
+    }
+
+    unsafe fn draw_expanded_media(
+        &self,
+        pill: crate::ui::geometry::PillRect,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+    ) {
+        let art_rect = D2D_RECT_F {
+            left: pill.x + 14.0,
+            top: pill.y + 14.0,
+            right: pill.x + 68.0,
+            bottom: pill.y + 68.0,
+        };
+        if let Some(ref bmp) = self.album_bitmap {
+            unsafe {
+                self.d2d_context.DrawBitmap(
+                    bmp,
+                    Some(&art_rect),
+                    snapshot.content_opacity,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+        } else {
+            let placeholder = D2D1_ROUNDED_RECT {
+                rect: art_rect,
+                radiusX: 10.0,
+                radiusY: 10.0,
+            };
+            unsafe {
+                self.d2d_context
+                    .FillRoundedRectangle(&placeholder, &self.surface_brush);
+            }
+        }
+
+        let title_str = if snapshot.title.is_empty() {
+            "LY-NOTCH"
+        } else {
+            snapshot.title.as_str()
+        };
+        let artist_str = if snapshot.artist.is_empty() {
+            "No active media"
+        } else {
+            snapshot.artist.as_str()
+        };
+
+        let title_w: Vec<u16> = title_str.encode_utf16().collect();
+        let artist_w: Vec<u16> = artist_str.encode_utf16().collect();
+
+        let title_rect = D2D_RECT_F {
+            left: pill.x + 78.0,
+            top: pill.y + 14.0,
+            right: pill.x + pill.width - 28.0,
+            bottom: pill.y + 34.0,
+        };
+        let artist_rect = D2D_RECT_F {
+            left: pill.x + 78.0,
+            top: pill.y + 34.0,
+            right: pill.x + pill.width - 28.0,
+            bottom: pill.y + 52.0,
+        };
+
+        unsafe {
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+            self.d2d_context.DrawText(
+                &title_w,
+                &self.title_format,
+                &title_rect,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity * 0.65));
+            self.d2d_context.DrawText(
+                &artist_w,
+                &self.subtitle_format,
+                &artist_rect,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        let vis_x = pill.x + 78.0;
+        let vis_bottom = pill.y + pill.height - 14.0;
+        for (i, &val) in snapshot.bars.iter().take(VISUALIZER_BARS).enumerate() {
+            let bar_h = 3.0 + val.clamp(0.0, 1.0) * 20.0;
+            let bx = vis_x + (i as f32) * 9.5;
+            let bar = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: bx,
+                    top: vis_bottom - bar_h,
+                    right: bx + 5.5,
+                    bottom: vis_bottom,
+                },
+                radiusX: 2.5,
+                radiusY: 2.5,
+            };
+            unsafe {
+                self.d2d_context
+                    .FillRoundedRectangle(&bar, &self.accent_brush);
+            }
+        }
+
+        let btns = media_button_rects(pill);
+        let labels = [
+            (btns.prev, "<<"),
+            (
+                btns.play_pause,
+                if snapshot.playback == PlaybackState::Playing {
+                    "||"
+                } else {
+                    ">"
+                },
+            ),
+            (btns.next, ">>"),
+        ];
+
+        for (r, glyph) in labels {
+            let btn_bg = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: r.0,
+                    top: r.1,
+                    right: r.0 + r.2,
+                    bottom: r.1 + r.3,
+                },
+                radiusX: 6.0,
+                radiusY: 6.0,
+            };
+            let glyph_w: Vec<u16> = glyph.encode_utf16().collect();
+            let text_r = D2D_RECT_F {
+                left: r.0 + 4.0,
+                top: r.1,
+                right: r.0 + r.2,
+                bottom: r.1 + r.3,
+            };
+            unsafe {
+                self.d2d_context
+                    .FillRoundedRectangle(&btn_bg, &self.surface_brush);
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+                self.d2d_context.DrawText(
+                    &glyph_w,
+                    &self.subtitle_format,
+                    &text_r,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
     }
 }
 
@@ -282,6 +635,23 @@ impl Drop for Renderer {
                 let _ = CloseHandle(self.frame_waitable);
             }
         }
+    }
+}
+
+fn decode_wic_bitmap(
+    wic: &IWICImagingFactory,
+    ctx: &ID2D1DeviceContext,
+    raw: &[u8],
+) -> Option<ID2D1Bitmap1> {
+    unsafe {
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(raw).ok()?;
+        let decoder = wic
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+            .ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let converted = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame).ok()?;
+        ctx.CreateBitmapFromWicBitmap(&converted, None).ok()
     }
 }
 

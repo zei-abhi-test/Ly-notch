@@ -6,13 +6,14 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage, RegisterClassExW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE,
-    MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT, WM_QUIT, WM_RBUTTONUP, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    GetWindowLongPtrW, KillTimer, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage,
+    RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    GWLP_USERDATA, GWL_EXSTYLE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT,
+    WM_LBUTTONUP, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_VISIBLE,
 };
 use windows::core::{w, Result};
 
@@ -22,6 +23,7 @@ use crate::platform::time::FrameClock;
 use crate::platform::tray::{TrayIcon, WM_APP_TRAY};
 
 pub const WM_APP_WAKE: u32 = WM_APP + 1;
+const OSD_TIMER_ID: usize = 1;
 
 pub struct NotchWindow {
     pub hwnd: HWND,
@@ -128,6 +130,18 @@ impl NotchWindow {
             let _ = DestroyWindow(self.hwnd);
         }
     }
+
+    pub fn start_osd_timer(&self, duration_ms: u32) {
+        unsafe {
+            let _ = SetTimer(self.hwnd, OSD_TIMER_ID, duration_ms, None);
+        }
+    }
+
+    pub fn stop_osd_timer(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, OSD_TIMER_ID);
+        }
+    }
 }
 
 pub trait NotchAppHandler {
@@ -230,6 +244,21 @@ unsafe extern "system" fn wnd_proc(
         WM_INPUT => {
             if let Some((x, y)) = read_cursor_window_coords(hwnd, lparam) {
                 emit_event(hwnd, PlatformEvent::CursorMoved { x, y });
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            emit_event(hwnd, PlatformEvent::PointerClicked { x, y });
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == OSD_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(hwnd, OSD_TIMER_ID);
+                }
+                emit_event(hwnd, PlatformEvent::OsdExpired);
             }
             LRESULT(0)
         }
