@@ -361,7 +361,7 @@ impl NotchCore {
     /// Returns `false` when `hidden_fullscreen && config.general.hide_in_fullscreen`,
     /// and `true` otherwise.
     pub fn is_visible(&self) -> bool {
-        todo!("Implement notch visibility rule")
+        !(self.hidden_fullscreen && self.config.general.hide_in_fullscreen)
     }
 
     /// Update fullscreen state and return transition effects:
@@ -369,16 +369,42 @@ impl NotchCore {
     /// - If the notch becomes hidden, force `hovered = false` and set `targets_changed = true`
     ///   when `hovered` changed.
     pub fn apply_fullscreen(&mut self, fullscreen: bool) -> StateEffects {
-        let _ = fullscreen;
-        todo!("Implement fullscreen state transition rule")
+        let before = self.is_visible();
+        self.hidden_fullscreen = fullscreen;
+        let after = self.is_visible();
+
+        let mut targets_changed = false;
+        if !after && self.hovered {
+            self.hovered = false;
+            targets_changed = true;
+        }
+
+        StateEffects {
+            targets_changed,
+            visibility_changed: before != after,
+            visible: after,
+        }
     }
 
     /// Update hover state and return transition effects:
     /// - When `!self.is_visible()`, ignore hover (`hovered` stays `false`).
     /// - Otherwise update `hovered` and set `targets_changed = true` only if it changed.
     pub fn apply_hover(&mut self, hovered: bool) -> StateEffects {
-        let _ = hovered;
-        todo!("Implement hover state transition rule")
+        if !self.is_visible() {
+            return StateEffects {
+                targets_changed: false,
+                visibility_changed: false,
+                visible: false,
+            };
+        }
+
+        let changed = self.hovered != hovered;
+        self.hovered = hovered;
+        StateEffects {
+            targets_changed: changed,
+            visibility_changed: false,
+            visible: true,
+        }
     }
 
     pub fn apply_media_metadata(&mut self, track: Option<MediaTrack>) -> bool {

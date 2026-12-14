@@ -202,8 +202,26 @@ pub struct ModuleDiff {
 ///
 /// Unchanged flags MUST NOT appear in either list.
 pub fn diff_modules(old: &ModulesConfig, new: &ModulesConfig) -> ModuleDiff {
-    let _ = (old, new);
-    todo!("Implement module enable/disable diffing for hot-reload")
+    let pairs = [
+        (ModuleKind::Media, old.media, new.media),
+        (ModuleKind::Visualizer, old.visualizer, new.visualizer),
+        (ModuleKind::SystemOsd, old.system_osd, new.system_osd),
+        (ModuleKind::PrivacyDots, old.privacy_dots, new.privacy_dots),
+        (ModuleKind::Notifications, old.notifications, new.notifications),
+        (ModuleKind::FileShelf, old.file_shelf, new.file_shelf),
+        (ModuleKind::Timer, old.timer, new.timer),
+        (ModuleKind::Ipc, old.ipc, new.ipc),
+    ];
+
+    let mut diff = ModuleDiff::default();
+    for (kind, was, now) in pairs {
+        if !was && now {
+            diff.enabled.push(kind);
+        } else if was && !now {
+            diff.disabled.push(kind);
+        }
+    }
+    diff
 }
 
 pub fn parse_config(toml_str: &str) -> Result<NotchConfig, toml::de::Error> {

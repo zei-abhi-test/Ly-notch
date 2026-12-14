@@ -46,14 +46,26 @@ impl Spring {
     /// - When `!self.is_active()` after stepping (or when within `SETTLE_EPSILON`),
     ///   snap `value = target` and `velocity = 0.0`.
     pub fn step(&mut self, params: SpringParams, dt: f32) {
-        let _ = (params, dt);
-        todo!("Implement second-order mass-spring-damper integrator")
+        if dt <= 0.0 || !dt.is_finite() {
+            return;
+        }
+        let dt = dt.min(0.033);
+        let mass = params.mass.max(0.01);
+        let force = -params.stiffness * (self.value - self.target) - params.damping * self.velocity;
+        let accel = force / mass;
+        self.velocity += accel * dt;
+        self.value += self.velocity * dt;
+
+        if !self.is_active() {
+            self.value = self.target;
+            self.velocity = 0.0;
+        }
     }
 
     /// Returns `true` while the spring has not settled within `SETTLE_EPSILON`:
     /// `|value - target| >= 0.05 || |velocity| >= 0.05`.
     pub fn is_active(&self) -> bool {
-        todo!("Return whether position or velocity is outside SETTLE_EPSILON")
+        (self.value - self.target).abs() >= SETTLE_EPSILON || self.velocity.abs() >= SETTLE_EPSILON
     }
 }
 
