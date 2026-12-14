@@ -1,7 +1,11 @@
+pub mod audio_loopback;
 pub mod config_watcher;
 pub mod display;
 pub mod fullscreen;
 pub mod input;
+pub mod media_smtc;
+pub mod privacy;
 pub mod time;
 pub mod tray;
+pub mod volume_osd;
 pub mod window;
