@@ -32,14 +32,26 @@ pub fn pill_rect_from_snapshot(
 ///
 /// Clamp `radius` to `[0.0, 0.5 * min(width, height)]`.
 pub fn rounded_rect_sdf(px: f32, py: f32, rect: PillRect) -> f32 {
-    let _ = (px, py, rect);
-    todo!("Implement exact rounded-rectangle signed distance function")
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return f32::INFINITY;
+    }
+    let half_w = rect.width * 0.5;
+    let half_h = rect.height * 0.5;
+    let r = rect.radius.clamp(0.0, half_w.min(half_h));
+
+    let cx = rect.x + half_w;
+    let cy = rect.y + half_h;
+    let dx = (px - cx).abs() - (half_w - r);
+    let dy = (py - cy).abs() - (half_h - r);
+
+    let outside = dx.max(0.0).hypot(dy.max(0.0));
+    let inside = dx.max(dy).min(0.0);
+    outside + inside - r
 }
 
 /// Returns `true` when `(px, py)` falls on or inside the rounded pill (`sdf <= 0.0`).
 pub fn hit_test_pill(px: f32, py: f32, rect: PillRect) -> bool {
-    let _ = (px, py, rect);
-    todo!("Hit test cursor coordinate against rounded_rect_sdf")
+    rounded_rect_sdf(px, py, rect) <= 0.0
 }
 
 #[cfg(test)]

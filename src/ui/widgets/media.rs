@@ -36,8 +36,47 @@ impl AudioVisualizer {
     /// or windowed FFT magnitude, apply perceptual log/dB compression, and set
     /// `self.active = true` when signal energy is present.
     pub fn push_pcm_samples(&mut self, samples: &[f32], sample_rate: u32) {
-        let _ = (samples, sample_rate);
-        todo!("Implement audio spectrum band analysis into 16 normalized bar targets")
+        if samples.is_empty() || sample_rate == 0 {
+            return;
+        }
+        let window_len = samples.len().min(512);
+        let slice = &samples[samples.len() - window_len..];
+
+        let peak = slice.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        if peak < 1e-4 {
+            self.targets = [0.0; VISUALIZER_BARS];
+            return;
+        }
+
+        let min_freq = 60.0_f32;
+        let max_freq = (sample_rate as f32 * 0.42).clamp(min_freq * 2.0, 14_000.0);
+        let ratio = (max_freq / min_freq).powf(1.0 / (VISUALIZER_BARS - 1) as f32);
+        let n_f32 = window_len as f32;
+
+        for (band, target) in self.targets.iter_mut().enumerate() {
+            let freq = min_freq * ratio.powi(band as i32);
+            let omega = 2.0 * std::f32::consts::PI * freq / sample_rate as f32;
+            let coeff = 2.0 * omega.cos();
+
+            let mut s1 = 0.0_f32;
+            let mut s2 = 0.0_f32;
+            for (i, &sample) in slice.iter().enumerate() {
+                let hann = if window_len > 1 {
+                    0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (n_f32 - 1.0)).cos())
+                } else {
+                    1.0
+                };
+                let s0 = sample * hann + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+
+            let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+            let mag = (2.0 / n_f32) * power.sqrt();
+            *target = ((1.0 + mag * 18.0).ln() / (1.0 + 18.0_f32).ln()).clamp(0.0, 1.0);
+        }
+
+        self.active = self.targets.iter().any(|&v| v > 0.01);
     }
 
     /// Smooth `self.bars[i]` toward `self.targets[i]` using `dt` seconds
@@ -46,8 +85,23 @@ impl AudioVisualizer {
     /// When `!self.active`, decay bars toward `0.0` and snap values `< 0.01` to `0.0`.
     /// Returns `self.is_active()`.
     pub fn step_bars(&mut self, dt: f32) -> bool {
-        let _ = dt;
-        todo!("Implement exponential attack/decay bar smoothing and settle-to-zero")
+        if dt <= 0.0 || !dt.is_finite() {
+            return self.is_active();
+        }
+        let dt = dt.min(0.033);
+        let attack = 1.0 - (-24.0 * dt).exp();
+        let decay = 1.0 - (-10.0 * dt).exp();
+
+        for (bar, &target) in self.bars.iter_mut().zip(self.targets.iter()) {
+            let goal = if self.active { target } else { 0.0 };
+            let alpha = if goal > *bar { attack } else { decay };
+            *bar += (goal - *bar) * alpha;
+            if !self.active && *bar < 0.01 {
+                *bar = 0.0;
+            }
+        }
+
+        self.is_active()
     }
 }
 
