@@ -1,0 +1,311 @@
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::core::state::{RgbaColor, ThemeConfig};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MonitorSelection {
+    Primary,
+    Index(usize),
+}
+
+impl Default for MonitorSelection {
+    fn default() -> Self {
+        Self::Primary
+    }
+}
+
+impl Serialize for MonitorSelection {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Primary => serializer.serialize_str("primary"),
+            Self::Index(idx) => serializer.serialize_u64(*idx as u64),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MonitorSelection {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawMonitor {
+            Text(String),
+            Index(usize),
+        }
+
+        match RawMonitor::deserialize(deserializer)? {
+            RawMonitor::Text(s) if s.eq_ignore_ascii_case("primary") => Ok(Self::Primary),
+            RawMonitor::Text(s) => s
+                .parse::<usize>()
+                .map(Self::Index)
+                .map_err(|_| serde::de::Error::custom(format!("invalid monitor selector: {s}"))),
+            RawMonitor::Index(idx) => Ok(Self::Index(idx)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub monitor: MonitorSelection,
+    pub hide_in_fullscreen: bool,
+    pub top_margin: i32,
+    pub titlebar_dodge: bool,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            monitor: MonitorSelection::Primary,
+            hide_in_fullscreen: true,
+            top_margin: 0,
+            titlebar_dodge: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PhysicsConfig {
+    pub stiffness: f32,
+    pub damping: f32,
+    pub mass: f32,
+}
+
+impl Default for PhysicsConfig {
+    fn default() -> Self {
+        Self {
+            stiffness: 380.0,
+            damping: 28.0,
+            mass: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ThemeToml {
+    pub background: String,
+    pub surface: String,
+    pub text: String,
+    pub accent: String,
+    pub corner_radius_idle: f32,
+    pub corner_radius_expanded: f32,
+}
+
+impl Default for ThemeToml {
+    fn default() -> Self {
+        Self {
+            background: "#09090B".to_string(),
+            surface: "#18181B".to_string(),
+            text: "#FAFAFA".to_string(),
+            accent: "#38BDF8".to_string(),
+            corner_radius_idle: 16.0,
+            corner_radius_expanded: 28.0,
+        }
+    }
+}
+
+impl ThemeToml {
+    pub fn to_theme_config(&self) -> ThemeConfig {
+        let defaults = ThemeConfig::default();
+        ThemeConfig {
+            background: parse_hex_color(&self.background).unwrap_or(defaults.background),
+            surface: parse_hex_color(&self.surface).unwrap_or(defaults.surface),
+            text: parse_hex_color(&self.text).unwrap_or(defaults.text),
+            accent: parse_hex_color(&self.accent).unwrap_or(defaults.accent),
+            corner_radius_idle: self.corner_radius_idle.max(0.0),
+            corner_radius_expanded: self.corner_radius_expanded.max(0.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ModulesConfig {
+    pub media: bool,
+    pub visualizer: bool,
+    pub system_osd: bool,
+    pub privacy_dots: bool,
+    pub notifications: bool,
+    pub file_shelf: bool,
+    pub timer: bool,
+    pub ipc: bool,
+}
+
+impl Default for ModulesConfig {
+    fn default() -> Self {
+        Self {
+            media: true,
+            visualizer: true,
+            system_osd: true,
+            privacy_dots: true,
+            notifications: false,
+            file_shelf: true,
+            timer: true,
+            ipc: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ScriptModuleConfig {
+    pub id: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub mode: String,
+    pub interval_ms: u64,
+}
+
+impl Default for ScriptModuleConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            mode: "interval".to_string(),
+            interval_ms: 5000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct NotchConfig {
+    pub general: GeneralConfig,
+    pub physics: PhysicsConfig,
+    pub theme: ThemeToml,
+    pub modules: ModulesConfig,
+    pub script_modules: Vec<ScriptModuleConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleKind {
+    Media,
+    Visualizer,
+    SystemOsd,
+    PrivacyDots,
+    Notifications,
+    FileShelf,
+    Timer,
+    Ipc,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModuleDiff {
+    pub enabled: Vec<ModuleKind>,
+    pub disabled: Vec<ModuleKind>,
+}
+
+/// Compare `old` and `new` `[modules]` toggles and return which modules
+/// transitioned from `false -> true` (`enabled`) and `true -> false` (`disabled`).
+///
+/// Unchanged flags MUST NOT appear in either list.
+pub fn diff_modules(old: &ModulesConfig, new: &ModulesConfig) -> ModuleDiff {
+    let _ = (old, new);
+    todo!("Implement module enable/disable diffing for hot-reload")
+}
+
+pub fn parse_config(toml_str: &str) -> Result<NotchConfig, toml::de::Error> {
+    toml::from_str(toml_str)
+}
+
+pub fn serialize_default_config() -> String {
+    toml::to_string_pretty(&NotchConfig::default()).unwrap_or_default()
+}
+
+pub fn parse_hex_color(input: &str) -> Option<RgbaColor> {
+    let hex = input.trim().strip_prefix('#')?;
+    match hex.len() {
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some(RgbaColor::from_rgb_u8(r, g, b))
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some(RgbaColor {
+                r: r as f32 / 255.0,
+                g: g as f32 / 255.0,
+                b: b as f32 / 255.0,
+                a: a as f32 / 255.0,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_spec_toml_and_monitor_variants() {
+        let raw = r##"
+[general]
+monitor = 1
+hide_in_fullscreen = false
+top_margin = 6
+titlebar_dodge = false
+
+[physics]
+stiffness = 450.0
+damping = 30.0
+mass = 1.2
+
+[theme]
+background = "#101014"
+accent = "#FF550080"
+corner_radius_idle = 14.0
+corner_radius_expanded = 24.0
+
+[modules]
+media = false
+notifications = true
+"##;
+
+        let cfg = parse_config(raw).expect("valid config.toml");
+        assert_eq!(cfg.general.monitor, MonitorSelection::Index(1));
+        assert!(!cfg.general.hide_in_fullscreen);
+        assert_eq!(cfg.general.top_margin, 6);
+        assert_eq!(cfg.physics.stiffness, 450.0);
+
+        let theme = cfg.theme.to_theme_config();
+        assert!((theme.accent.r - 1.0).abs() < 1e-3);
+        assert!((theme.accent.a - (128.0 / 255.0)).abs() < 1e-2);
+        assert!(!cfg.modules.media);
+        assert!(cfg.modules.notifications);
+        assert!(cfg.modules.ipc);
+    }
+
+    #[test]
+    fn empty_toml_uses_spec_defaults() {
+        let cfg = parse_config("").expect("empty toml uses defaults");
+        assert_eq!(cfg, NotchConfig::default());
+    }
+
+    #[test]
+    fn diff_modules_reports_only_changed_flags() {
+        let old = ModulesConfig::default();
+        let mut new = old;
+        new.media = false;
+        new.visualizer = false;
+        new.notifications = true;
+
+        let diff = diff_modules(&old, &new);
+        assert_eq!(diff.enabled, vec![ModuleKind::Notifications]);
+        assert_eq!(diff.disabled, vec![ModuleKind::Media, ModuleKind::Visualizer]);
+    }
+
+    #[test]
+    fn diff_modules_identical_configs_is_empty() {
+        let cfg = ModulesConfig::default();
+        let diff = diff_modules(&cfg, &cfg);
+        assert!(diff.enabled.is_empty());
+        assert!(diff.disabled.is_empty());
+    }
+}
