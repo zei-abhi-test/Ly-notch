@@ -39,14 +39,18 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::core::{w, Interface, Result};
 
-use crate::core::events::PlaybackState;
+use crate::core::events::{NotificationPill, PlaybackState};
 use crate::core::state::{
     ActivitySnapshot, RgbaColor, ScriptPillSnapshot, ThemeConfig, UiSnapshot, CANVAS_MAX_WIDTH,
     TOP_PADDING, VISUALIZER_BARS,
 };
+use crate::core::timer::TimerStatus;
 use crate::ui::geometry::pill_rect_from_snapshot;
 use crate::ui::widgets::activity::status_color;
 use crate::ui::widgets::media::media_button_rects;
+use crate::ui::widgets::osd::present_system_osd;
+use crate::ui::widgets::shelf::{clear_button_rect, shelf_chip_rects};
+use crate::ui::widgets::timer::timer_button_rects;
 
 const CAMERA_DOT_COLOR: RgbaColor = RgbaColor::from_rgb_u8(0x22, 0xC5, 0x5E);
 const MIC_DOT_COLOR: RgbaColor = RgbaColor::from_rgb_u8(0xF9, 0x73, 0x16);
@@ -321,17 +325,29 @@ impl Renderer {
 
             self.draw_privacy_dots(pill.x, pill.y, pill.width, pill.height, snapshot);
 
-            if !snapshot.hovered && snapshot.osd.active && snapshot.content_opacity > 0.01 {
-                self.draw_volume_osd(pill.x, pill.y, pill.width, pill.height, snapshot, theme);
-            } else if snapshot.hovered && snapshot.content_opacity > 0.01 {
-                if let Some(ref activity) = snapshot.activity {
+            if !snapshot.hovered && !snapshot.shelf.drag_hovering && snapshot.osd.active && snapshot.content_opacity > 0.01 {
+                self.draw_system_osd(pill.x, pill.y, pill.width, pill.height, snapshot, theme);
+            } else if (snapshot.hovered || snapshot.shelf.drag_hovering) && snapshot.content_opacity > 0.01 {
+                if snapshot.shelf.drag_hovering || !snapshot.shelf.labels.is_empty() {
+                    self.draw_expanded_shelf(pill, snapshot, theme);
+                } else if let Some(ref activity) = snapshot.activity {
                     self.draw_expanded_activity(pill, activity, snapshot.content_opacity, theme);
-                } else {
+                } else if snapshot.has_track || snapshot.playback != PlaybackState::Stopped {
                     self.draw_expanded_media(pill, snapshot, theme);
+                } else {
+                    self.draw_expanded_timer(pill, snapshot, theme);
+                }
+            } else if let Some(ref notif) = snapshot.notification {
+                if snapshot.content_opacity > 0.01 {
+                    self.draw_notification_pill(pill, notif, snapshot.content_opacity, theme);
                 }
             } else if let Some(ref activity) = snapshot.activity {
                 if snapshot.content_opacity > 0.01 {
                     self.draw_compact_activity(pill, activity, snapshot.content_opacity, theme);
+                }
+            } else if snapshot.timer.status != TimerStatus::Idle {
+                if snapshot.content_opacity > 0.01 {
+                    self.draw_compact_timer(pill, snapshot, theme);
                 }
             } else if let Some(ref script) = snapshot.script_pill {
                 if snapshot.content_opacity > 0.01 {
@@ -339,6 +355,10 @@ impl Renderer {
                 }
             } else if snapshot.playback == PlaybackState::Playing {
                 self.draw_compact_eq(pill.x, pill.y, pill.width, pill.height, snapshot);
+            }
+
+            if !snapshot.hovered && !snapshot.shelf.drag_hovering && snapshot.battery.known && snapshot.battery.percent <= 20 {
+                self.draw_low_battery_ring(pill.x, pill.y, pill.height, snapshot);
             }
 
             self.d2d_context.EndDraw(None, None)?;
@@ -416,7 +436,7 @@ impl Renderer {
         }
     }
 
-    unsafe fn draw_volume_osd(
+    unsafe fn draw_system_osd(
         &self,
         px: f32,
         py: f32,
@@ -425,16 +445,17 @@ impl Renderer {
         snapshot: &UiSnapshot,
         theme: &ThemeConfig,
     ) {
-        let label = if snapshot.osd.muted {
-            "MUTED".to_string()
+        let pres = present_system_osd(snapshot.osd.kind, theme);
+        let label_w: Vec<u16> = pres.label.encode_utf16().collect();
+        let right_limit = if pres.fill_ratio.is_some() {
+            px + 86.0
         } else {
-            format!("{}%", (snapshot.osd.level * 100.0).round() as u32)
+            px + pw - 16.0
         };
-        let label_w: Vec<u16> = label.encode_utf16().collect();
         let text_rect = D2D_RECT_F {
             left: px + 14.0,
             top: py,
-            right: px + 76.0,
+            right: right_limit,
             bottom: py + ph,
         };
         unsafe {
@@ -450,30 +471,15 @@ impl Renderer {
             );
         }
 
-        let track_x = px + 80.0;
-        let track_w = (pw - 96.0).max(20.0);
-        let track_y = py + ph * 0.5 - 3.0;
-        let track = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: track_x,
-                top: track_y,
-                right: track_x + track_w,
-                bottom: track_y + 6.0,
-            },
-            radiusX: 3.0,
-            radiusY: 3.0,
-        };
-        unsafe {
-            self.d2d_context
-                .FillRoundedRectangle(&track, &self.surface_brush);
-        }
-
-        if !snapshot.osd.muted && snapshot.osd.level > 0.01 {
-            let fill = D2D1_ROUNDED_RECT {
+        if let Some(ratio) = pres.fill_ratio {
+            let track_x = px + 90.0;
+            let track_w = (pw - 106.0).max(20.0);
+            let track_y = py + ph * 0.5 - 3.0;
+            let track = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: track_x,
                     top: track_y,
-                    right: track_x + track_w * snapshot.osd.level.clamp(0.0, 1.0),
+                    right: track_x + track_w,
                     bottom: track_y + 6.0,
                 },
                 radiusX: 3.0,
@@ -481,8 +487,50 @@ impl Renderer {
             };
             unsafe {
                 self.d2d_context
-                    .FillRoundedRectangle(&fill, &self.accent_brush);
+                    .FillRoundedRectangle(&track, &self.surface_brush);
             }
+
+            if ratio > 0.01 {
+                let fill = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: track_x,
+                        top: track_y,
+                        right: track_x + track_w * ratio,
+                        bottom: track_y + 6.0,
+                    },
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                };
+                unsafe {
+                    self.dot_brush
+                        .SetColor(&to_d2d_color(pres.accent, snapshot.content_opacity));
+                    self.d2d_context.FillRoundedRectangle(&fill, &self.dot_brush);
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_low_battery_ring(&self, px: f32, py: f32, ph: f32, snapshot: &UiSnapshot) {
+        let cy = py + ph * 0.5;
+        let color = if snapshot.battery.charging {
+            RgbaColor::from_rgb_u8(0x22, 0xC5, 0x5E)
+        } else {
+            RgbaColor::from_rgb_u8(0xEF, 0x44, 0x44)
+        };
+        let ring = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: px + 10.0,
+                top: cy - 5.0,
+                right: px + 20.0,
+                bottom: cy + 5.0,
+            },
+            radiusX: 5.0,
+            radiusY: 5.0,
+        };
+        unsafe {
+            self.dot_brush.SetColor(&to_d2d_color(color, 1.0));
+            self.d2d_context
+                .DrawRoundedRectangle(&ring, &self.dot_brush, 1.8, None);
         }
     }
 
@@ -855,7 +903,8 @@ impl Renderer {
         };
         unsafe {
             self.dot_brush.SetColor(&to_d2d_color(dot_color, opacity));
-            self.d2d_context.FillRoundedRectangle(&dot, &self.dot_brush);
+            self.d2d_context
+                .FillRoundedRectangle(&dot, &self.dot_brush);
             self.text_brush.SetColor(&to_d2d_color(theme.text, opacity));
             self.d2d_context.DrawText(
                 &label_w,
@@ -867,7 +916,295 @@ impl Renderer {
             );
         }
     }
-}
+
+        unsafe fn draw_compact_timer(
+            &self,
+            pill: crate::ui::geometry::PillRect,
+            snapshot: &UiSnapshot,
+            theme: &ThemeConfig,
+        ) {
+            let cy = pill.y + pill.height * 0.5;
+            let dot = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: pill.x + 12.0,
+                    top: cy - 3.5,
+                    right: pill.x + 19.0,
+                    bottom: cy + 3.5,
+                },
+                radiusX: 3.5,
+                radiusY: 3.5,
+            };
+            let label = format!("FOCUS {}", snapshot.timer.formatted);
+            let label_w: Vec<u16> = label.encode_utf16().collect();
+            let text_r = D2D_RECT_F {
+                left: pill.x + 25.0,
+                top: pill.y,
+                right: pill.x + pill.width - 14.0,
+                bottom: pill.y + pill.height,
+            };
+            unsafe {
+                self.d2d_context
+                    .FillRoundedRectangle(&dot, &self.accent_brush);
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+                self.d2d_context.DrawText(
+                    &label_w,
+                    &self.subtitle_format,
+                    &text_r,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        unsafe fn draw_expanded_timer(
+            &self,
+            pill: crate::ui::geometry::PillRect,
+            snapshot: &UiSnapshot,
+            theme: &ThemeConfig,
+        ) {
+            let title = format!("Focus Timer — {}", snapshot.timer.formatted);
+            let title_w: Vec<u16> = title.encode_utf16().collect();
+            let title_r = D2D_RECT_F {
+                left: pill.x + 18.0,
+                top: pill.y + 14.0,
+                right: pill.x + pill.width - 28.0,
+                bottom: pill.y + 38.0,
+            };
+            let bat_text = if snapshot.battery.known {
+                format!(
+                    "Battery {}%{}",
+                    snapshot.battery.percent,
+                    if snapshot.battery.charging { " (CHG)" } else { "" }
+                )
+            } else {
+                "Drop files here anytime".to_string()
+            };
+            let bat_w: Vec<u16> = bat_text.encode_utf16().collect();
+            let sub_r = D2D_RECT_F {
+                left: pill.x + 18.0,
+                top: pill.y + 38.0,
+                right: pill.x + pill.width - 18.0,
+                bottom: pill.y + 56.0,
+            };
+            unsafe {
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+                self.d2d_context.DrawText(
+                    &title_w,
+                    &self.title_format,
+                    &title_r,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity * 0.65));
+                self.d2d_context.DrawText(
+                    &bat_w,
+                    &self.subtitle_format,
+                    &sub_r,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            let r = timer_button_rects(pill);
+            let toggle_label = if snapshot.timer.status == TimerStatus::Running {
+                "Pause"
+            } else {
+                "Start"
+            };
+            let btns = [
+                (r.toggle, toggle_label),
+                (r.reset, "Reset"),
+                (r.preset25, "25m"),
+                (r.preset5, "5m"),
+            ];
+            for (rect, text) in btns {
+                let bg = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: rect.0,
+                        top: rect.1,
+                        right: rect.0 + rect.2,
+                        bottom: rect.1 + rect.3,
+                    },
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                let w: Vec<u16> = text.encode_utf16().collect();
+                let tr = D2D_RECT_F {
+                    left: rect.0 + 8.0,
+                    top: rect.1,
+                    right: rect.0 + rect.2,
+                    bottom: rect.1 + rect.3,
+                };
+                unsafe {
+                    self.d2d_context
+                        .FillRoundedRectangle(&bg, &self.surface_brush);
+                    self.text_brush
+                        .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+                    self.d2d_context.DrawText(
+                        &w,
+                        &self.subtitle_format,
+                        &tr,
+                        &self.text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+        }
+
+        unsafe fn draw_expanded_shelf(
+            &self,
+            pill: crate::ui::geometry::PillRect,
+            snapshot: &UiSnapshot,
+            theme: &ThemeConfig,
+        ) {
+            let header = if snapshot.shelf.drag_hovering {
+                "Drop files onto LY-NOTCH shelf".to_string()
+            } else {
+                format!("File Shelf ({}) — drag chips out", snapshot.shelf.labels.len())
+            };
+            let header_w: Vec<u16> = header.encode_utf16().collect();
+            let header_r = D2D_RECT_F {
+                left: pill.x + 16.0,
+                top: pill.y + 14.0,
+                right: pill.x + pill.width - 76.0,
+                bottom: pill.y + 36.0,
+            };
+            unsafe {
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+                self.d2d_context.DrawText(
+                    &header_w,
+                    &self.title_format,
+                    &header_r,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+
+            if !snapshot.shelf.labels.is_empty() {
+                let clr = clear_button_rect(pill);
+                let clr_bg = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: clr.0,
+                        top: clr.1,
+                        right: clr.0 + clr.2,
+                        bottom: clr.1 + clr.3,
+                    },
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                };
+                let clr_w: Vec<u16> = "Clear".encode_utf16().collect();
+                let clr_r = D2D_RECT_F {
+                    left: clr.0 + 10.0,
+                    top: clr.1,
+                    right: clr.0 + clr.2,
+                    bottom: clr.1 + clr.3,
+                };
+                unsafe {
+                    self.d2d_context
+                        .FillRoundedRectangle(&clr_bg, &self.surface_brush);
+                    self.d2d_context.DrawText(
+                        &clr_w,
+                        &self.subtitle_format,
+                        &clr_r,
+                        &self.text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+
+                for (label, rect) in snapshot
+                    .shelf
+                    .labels
+                    .iter()
+                    .zip(shelf_chip_rects(pill, snapshot.shelf.labels.len()))
+                {
+                    let chip_bg = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: rect.0,
+                            top: rect.1,
+                            right: rect.0 + rect.2,
+                            bottom: rect.1 + rect.3,
+                        },
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    let lw: Vec<u16> = label.encode_utf16().collect();
+                    let lr = D2D_RECT_F {
+                        left: rect.0 + 8.0,
+                        top: rect.1,
+                        right: rect.0 + rect.2 - 8.0,
+                        bottom: rect.1 + rect.3,
+                    };
+                    unsafe {
+                        self.d2d_context
+                            .FillRoundedRectangle(&chip_bg, &self.surface_brush);
+                        self.d2d_context.DrawText(
+                            &lw,
+                            &self.subtitle_format,
+                            &lr,
+                            &self.text_brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+            }
+        }
+
+        unsafe fn draw_notification_pill(
+            &self,
+            pill: crate::ui::geometry::PillRect,
+            notif: &NotificationPill,
+            opacity: f32,
+            theme: &ThemeConfig,
+        ) {
+            let header = format!("{} — {}", notif.app, notif.title);
+            let hw: Vec<u16> = header.encode_utf16().collect();
+            let bw: Vec<u16> = notif.body.encode_utf16().collect();
+            let hr = D2D_RECT_F {
+                left: pill.x + 16.0,
+                top: pill.y + 8.0,
+                right: pill.x + pill.width - 16.0,
+                bottom: pill.y + 26.0,
+            };
+            let br = D2D_RECT_F {
+                left: pill.x + 16.0,
+                top: pill.y + 26.0,
+                right: pill.x + pill.width - 16.0,
+                bottom: pill.y + 46.0,
+            };
+            unsafe {
+                self.text_brush.SetColor(&to_d2d_color(theme.text, opacity));
+                self.d2d_context.DrawText(
+                    &hw,
+                    &self.title_format,
+                    &hr,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text, opacity * 0.72));
+                self.d2d_context.DrawText(
+                    &bw,
+                    &self.subtitle_format,
+                    &br,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
 
 impl Drop for Renderer {
     fn drop(&mut self) {

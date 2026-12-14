@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::core::Result;
 
 use crate::core::config::{diff_modules, ModuleKind, NotchConfig};
@@ -24,35 +24,42 @@ use crate::platform::config_watcher::{
 use crate::platform::display::{
     compute_notch_window_rect, enable_per_monitor_dpi_v2, select_target_monitor,
 };
+use crate::platform::drop_shelf::{start_drag_out, DropShelfTarget};
 use crate::platform::fullscreen::FullscreenWatcher;
+use crate::platform::input::set_keyboard_raw_input;
 use crate::platform::ipc::IpcServer;
 use crate::platform::media_smtc::SmtcMonitor;
+use crate::platform::notifications::NotificationMonitor;
 use crate::platform::privacy::PrivacyMonitor;
 use crate::platform::scripts::ScriptRunner;
+use crate::platform::system_osd::SystemOsdMonitor;
 use crate::platform::volume_osd::VolumeOsdMonitor;
 use crate::platform::window::{run_event_loop, NotchAppHandler, NotchWindow};
 use crate::ui::geometry::{hit_test_pill, pill_rect_from_snapshot};
 use crate::ui::renderer::Renderer;
 use crate::ui::spring::{NotchSprings, SpringParams};
 use crate::ui::widgets::media::{hit_test_media_controls, AudioVisualizer};
+use crate::ui::widgets::shelf::{hit_test_shelf, in_shelf_drag_area, ShelfAction};
+use crate::ui::widgets::timer::{hit_test_timer_controls, TimerAction};
 
 const OSD_TIMEOUT_MS: u32 = 2200;
+const NOTIFICATION_TIMEOUT_MS: u32 = 4500;
 
-struct ComGuard;
+struct OleGuard;
 
-impl ComGuard {
+impl OleGuard {
     fn init() -> Result<Self> {
         unsafe {
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            OleInitialize(None)?;
         }
         Ok(Self)
     }
 }
 
-impl Drop for ComGuard {
+impl Drop for OleGuard {
     fn drop(&mut self) {
         unsafe {
-            CoUninitialize();
+            OleUninitialize();
         }
     }
 }
@@ -61,13 +68,19 @@ struct ModuleHandles {
     smtc: Option<SmtcMonitor>,
     loopback: Option<AudioLoopbackMonitor>,
     volume_osd: Option<VolumeOsdMonitor>,
+    system_osd: Option<SystemOsdMonitor>,
     privacy: Option<PrivacyMonitor>,
     ipc: Option<IpcServer>,
     scripts: Option<ScriptRunner>,
+    drop_shelf: Option<DropShelfTarget>,
+    notifications: Option<NotificationMonitor>,
 }
 
 impl ModuleHandles {
     fn init_enabled(cfg: &NotchConfig, hwnd: HWND, tx: &Sender<PlatformEvent>) -> Self {
+        if cfg.modules.system_osd {
+            let _ = set_keyboard_raw_input(hwnd, true);
+        }
         let scripts = (!cfg.script_modules.is_empty())
             .then(|| ScriptRunner::start(&cfg.script_modules, hwnd, tx))
             .filter(|r| !r.is_empty());
@@ -80,6 +93,11 @@ impl ModuleHandles {
                 .system_osd
                 .then(|| VolumeOsdMonitor::start(hwnd, tx.clone()).ok())
                 .flatten(),
+            system_osd: cfg
+                .modules
+                .system_osd
+                .then(|| SystemOsdMonitor::start(hwnd, tx.clone()).ok())
+                .flatten(),
             privacy: cfg
                 .modules
                 .privacy_dots
@@ -91,6 +109,16 @@ impl ModuleHandles {
                 .then(|| IpcServer::start(hwnd, tx.clone()).ok())
                 .flatten(),
             scripts,
+            drop_shelf: cfg
+                .modules
+                .file_shelf
+                .then(|| DropShelfTarget::register(hwnd, tx.clone()).ok())
+                .flatten(),
+            notifications: cfg
+                .modules
+                .notifications
+                .then(|| NotificationMonitor::start(hwnd, tx.clone()))
+                .flatten(),
         }
     }
 
@@ -139,6 +167,14 @@ impl<'a> AppState<'a> {
         }
     }
 
+    fn sync_focus_timer_tick(&self) {
+        if self.core.timer.is_running() {
+            self.window.start_focus_timer();
+        } else {
+            self.window.stop_focus_timer();
+        }
+    }
+
     fn make_snapshot(&self) -> UiSnapshot {
         let base = self.springs.snapshot(self.core.hovered);
         let (title, artist, has_track) = match &self.core.media.track {
@@ -159,9 +195,20 @@ impl<'a> AppState<'a> {
             art_revision: self.core.media.art_revision,
             bars: self.visualizer.bars,
             osd: self.core.osd,
+            battery: self.core.battery,
             privacy: self.core.privacy,
             activity: self.core.active_activity_snapshot(),
             script_pill: self.core.active_script_pill(),
+            timer: self.core.timer_snapshot(),
+            shelf: self.core.shelf_snapshot(),
+            notification: self.core.notification.clone(),
+        }
+    }
+
+    fn render_if_visible(&mut self) {
+        if self.core.is_visible() {
+            let snapshot = self.make_snapshot();
+            let _ = self.renderer.render(&snapshot, &self.core.theme);
         }
     }
 
@@ -178,8 +225,7 @@ impl<'a> AppState<'a> {
         }
 
         if effects.visible && (effects.visibility_changed || effects.targets_changed) {
-            let snapshot = self.make_snapshot();
-            let _ = self.renderer.render(&snapshot, &self.core.theme);
+            self.render_if_visible();
         }
     }
 
@@ -200,10 +246,7 @@ impl<'a> AppState<'a> {
             .resize_and_set_dpi(phys_w as u32, phys_h as u32, monitor.dpi as f32);
         self.fullscreen_watcher
             .set_target_monitor(monitor.handle, monitor.rect);
-        if self.core.is_visible() {
-            let snapshot = self.make_snapshot();
-            let _ = self.renderer.render(&snapshot, &self.core.theme);
-        }
+        self.render_if_visible();
     }
 
     fn reload_config(&mut self) {
@@ -227,6 +270,8 @@ impl<'a> AppState<'a> {
                 }
                 ModuleKind::SystemOsd => {
                     self.modules.volume_osd = None;
+                    self.modules.system_osd = None;
+                    let _ = set_keyboard_raw_input(self.window.hwnd, false);
                     self.window.stop_osd_timer();
                 }
                 ModuleKind::PrivacyDots => {
@@ -236,7 +281,16 @@ impl<'a> AppState<'a> {
                     self.modules.ipc = None;
                     self.window.stop_activity_timer();
                 }
-                _ => {}
+                ModuleKind::Timer => {
+                    self.window.stop_focus_timer();
+                }
+                ModuleKind::FileShelf => {
+                    self.modules.drop_shelf = None;
+                }
+                ModuleKind::Notifications => {
+                    self.modules.notifications = None;
+                    self.window.stop_notification_timer();
+                }
             }
         }
         for kind in diff.enabled {
@@ -245,8 +299,11 @@ impl<'a> AppState<'a> {
                     self.modules.smtc = Some(SmtcMonitor::start(self.window.hwnd, self.bg_tx.clone()));
                 }
                 ModuleKind::SystemOsd => {
+                    let _ = set_keyboard_raw_input(self.window.hwnd, true);
                     self.modules.volume_osd =
                         VolumeOsdMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
+                    self.modules.system_osd =
+                        SystemOsdMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
                 }
                 ModuleKind::PrivacyDots => {
                     self.modules.privacy =
@@ -255,16 +312,27 @@ impl<'a> AppState<'a> {
                 ModuleKind::Ipc => {
                     self.modules.ipc = IpcServer::start(self.window.hwnd, self.bg_tx.clone()).ok();
                 }
-                _ => {}
+                ModuleKind::FileShelf => {
+                    self.modules.drop_shelf =
+                        DropShelfTarget::register(self.window.hwnd, self.bg_tx.clone()).ok();
+                }
+                ModuleKind::Notifications => {
+                    self.modules.notifications =
+                        NotificationMonitor::start(self.window.hwnd, self.bg_tx.clone());
+                }
+                ModuleKind::Visualizer | ModuleKind::Timer => {}
             }
         }
 
         if new_cfg.script_modules != self.core.config.script_modules {
             self.modules.scripts = None;
             if !new_cfg.script_modules.is_empty() {
-                self.modules.scripts =
-                    Some(ScriptRunner::start(&new_cfg.script_modules, self.window.hwnd, &self.bg_tx))
-                        .filter(|r| !r.is_empty());
+                self.modules.scripts = Some(ScriptRunner::start(
+                    &new_cfg.script_modules,
+                    self.window.hwnd,
+                    &self.bg_tx,
+                ))
+                .filter(|r| !r.is_empty());
             }
         }
 
@@ -308,20 +376,70 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 let effects = self.core.apply_hover(inside);
                 self.apply_state_effects(effects);
             }
-            PlatformEvent::PointerClicked { x, y } => {
-                if !self.core.hovered || !self.core.is_visible() {
-                    return;
-                }
-                if self.core.activities.active_primary().is_some() {
+            PlatformEvent::PointerDown { .. } => {}
+            PlatformEvent::DragOutRequested { x, y } => {
+                if !self.core.hovered || self.core.shelf.is_empty() {
                     return;
                 }
                 let logical_x = x / self.core.dpi_scale.max(0.5);
                 let logical_y = y / self.core.dpi_scale.max(0.5);
                 let snapshot = self.make_snapshot();
                 let pill = pill_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
-                if let Some(action) = hit_test_media_controls(logical_x, logical_y, pill) {
-                    if let Some(ref smtc) = self.modules.smtc {
-                        smtc.send_control(action);
+                if in_shelf_drag_area(logical_x, logical_y, pill) {
+                    let _ = start_drag_out(&self.core.shelf.items);
+                }
+            }
+            PlatformEvent::PointerClicked { x, y } => {
+                if !self.core.hovered || !self.core.is_visible() {
+                    return;
+                }
+                let logical_x = x / self.core.dpi_scale.max(0.5);
+                let logical_y = y / self.core.dpi_scale.max(0.5);
+                let snapshot = self.make_snapshot();
+                let pill = pill_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
+
+                if !self.core.shelf.is_empty() {
+                    if let Some(action) =
+                        hit_test_shelf(logical_x, logical_y, pill, self.core.shelf.len())
+                    {
+                        match action {
+                            ShelfAction::ClearAll => self.core.shelf.clear(),
+                            ShelfAction::RemoveIndex(idx) => {
+                                self.core.shelf.remove_at(idx);
+                            }
+                        }
+                        self.springs.set_targets(self.core.target());
+                        self.render_if_visible();
+                    }
+                    return;
+                }
+
+                if self.core.activities.active_primary().is_some() {
+                    return;
+                }
+
+                if self.core.media.track.is_some()
+                    || self.core.media.playback != PlaybackState::Stopped
+                {
+                    if let Some(action) = hit_test_media_controls(logical_x, logical_y, pill) {
+                        if let Some(ref smtc) = self.modules.smtc {
+                            smtc.send_control(action);
+                        }
+                    }
+                    return;
+                }
+
+                if self.core.config.modules.timer {
+                    if let Some(action) = hit_test_timer_controls(logical_x, logical_y, pill) {
+                        match action {
+                            TimerAction::ToggleStartPause => self.core.timer.toggle_start_pause(),
+                            TimerAction::Reset => self.core.timer.reset(),
+                            TimerAction::Preset25 => self.core.timer.set_preset_minutes(25),
+                            TimerAction::Preset5 => self.core.timer.set_preset_minutes(5),
+                        }
+                        self.sync_focus_timer_tick();
+                        self.springs.set_targets(self.core.target());
+                        self.render_if_visible();
                     }
                 }
             }
@@ -342,10 +460,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 let _ = self
                     .renderer
                     .resize_and_set_dpi(phys_w as u32, phys_h as u32, dpi as f32);
-                if self.core.is_visible() {
-                    let snapshot = self.make_snapshot();
-                    let _ = self.renderer.render(&snapshot, &self.core.theme);
-                }
+                self.render_if_visible();
             }
             PlatformEvent::MonitorLayoutChanged => {
                 self.sync_monitor_layout();
@@ -364,10 +479,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
                     self.renderer
                         .update_album_art(bytes, self.core.media.art_revision);
                     self.springs.set_targets(self.core.target());
-                    if self.core.is_visible() {
-                        let snapshot = self.make_snapshot();
-                        let _ = self.renderer.render(&snapshot, &self.core.theme);
-                    }
+                    self.render_if_visible();
                 }
             }
             PlatformEvent::MediaPlaybackChanged(playback) => {
@@ -382,10 +494,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
                         self.visualizer.set_stopped();
                     }
                     self.springs.set_targets(self.core.target());
-                    if self.core.is_visible() {
-                        let snapshot = self.make_snapshot();
-                        let _ = self.renderer.render(&snapshot, &self.core.theme);
-                    }
+                    self.render_if_visible();
                 }
             }
             PlatformEvent::AudioPcmFrame {
@@ -405,10 +514,35 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 self.core.apply_volume(level, muted);
                 self.window.start_osd_timer(OSD_TIMEOUT_MS);
                 self.springs.set_targets(self.core.target());
-                if self.core.is_visible() {
-                    let snapshot = self.make_snapshot();
-                    let _ = self.renderer.render(&snapshot, &self.core.theme);
+                self.render_if_visible();
+            }
+            PlatformEvent::BrightnessChanged(percent) => {
+                if !self.core.config.modules.system_osd {
+                    return;
                 }
+                self.core.apply_brightness(percent);
+                self.window.start_osd_timer(OSD_TIMEOUT_MS);
+                self.springs.set_targets(self.core.target());
+                self.render_if_visible();
+            }
+            PlatformEvent::CapsLockChanged(enabled) => {
+                if !self.core.config.modules.system_osd {
+                    return;
+                }
+                self.core.apply_caps_lock(enabled);
+                self.window.start_osd_timer(OSD_TIMEOUT_MS);
+                self.springs.set_targets(self.core.target());
+                self.render_if_visible();
+            }
+            PlatformEvent::PowerStatusChanged { percent, charging } => {
+                if !self.core.config.modules.system_osd {
+                    return;
+                }
+                if self.core.apply_power_status(percent, charging) {
+                    self.window.start_osd_timer(OSD_TIMEOUT_MS);
+                }
+                self.springs.set_targets(self.core.target());
+                self.render_if_visible();
             }
             PlatformEvent::OsdExpired => {
                 if self.core.clear_osd() {
@@ -418,10 +552,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
             PlatformEvent::PrivacyChanged { camera, mic } => {
                 if self.core.apply_privacy(camera, mic) {
                     self.springs.set_targets(self.core.target());
-                    if self.core.is_visible() {
-                        let snapshot = self.make_snapshot();
-                        let _ = self.renderer.render(&snapshot, &self.core.theme);
-                    }
+                    self.render_if_visible();
                 }
             }
             PlatformEvent::ActivityReceived(payload) => {
@@ -432,10 +563,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 self.core.apply_activity(payload, now);
                 self.reschedule_activity_timer();
                 self.springs.set_targets(self.core.target());
-                if self.core.is_visible() {
-                    let snapshot = self.make_snapshot();
-                    let _ = self.renderer.render(&snapshot, &self.core.theme);
-                }
+                self.render_if_visible();
             }
             PlatformEvent::ActivityTick => {
                 let now = self.now_ms();
@@ -443,18 +571,63 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 self.reschedule_activity_timer();
                 if changed {
                     self.springs.set_targets(self.core.target());
-                    if self.core.is_visible() {
-                        let snapshot = self.make_snapshot();
-                        let _ = self.renderer.render(&snapshot, &self.core.theme);
-                    }
+                    self.render_if_visible();
                 }
             }
             PlatformEvent::ScriptModuleUpdated { id, payload } => {
                 self.core.apply_script_output(id, payload);
                 self.springs.set_targets(self.core.target());
-                if self.core.is_visible() {
-                    let snapshot = self.make_snapshot();
-                    let _ = self.renderer.render(&snapshot, &self.core.theme);
+                self.render_if_visible();
+            }
+            PlatformEvent::TimerSecondTick => {
+                let completed = self.core.timer.tick_one_second();
+                if completed {
+                    self.sync_focus_timer_tick();
+                    self.springs.set_targets(self.core.target());
+                }
+                self.render_if_visible();
+            }
+            PlatformEvent::TrayToggleTimerRequested => {
+                if !self.core.config.modules.timer {
+                    return;
+                }
+                self.core.timer.toggle_start_pause();
+                self.sync_focus_timer_tick();
+                self.springs.set_targets(self.core.target());
+                self.render_if_visible();
+            }
+            PlatformEvent::ShelfDragState(hovering) => {
+                if !self.core.config.modules.file_shelf {
+                    return;
+                }
+                if self.core.shelf.drag_hovering != hovering {
+                    self.core.shelf.drag_hovering = hovering;
+                    self.springs.set_targets(self.core.target());
+                    self.render_if_visible();
+                }
+            }
+            PlatformEvent::FilesDropped(paths) => {
+                if !self.core.config.modules.file_shelf {
+                    return;
+                }
+                if self.core.shelf.add_paths(paths) > 0 {
+                    self.springs.set_targets(self.core.target());
+                    self.render_if_visible();
+                }
+            }
+            PlatformEvent::NotificationReceived(notif) => {
+                if !self.core.config.modules.notifications {
+                    return;
+                }
+                self.core.notification = Some(notif);
+                self.window.start_notification_timer(NOTIFICATION_TIMEOUT_MS);
+                self.springs.set_targets(self.core.target());
+                self.render_if_visible();
+            }
+            PlatformEvent::NotificationExpired => {
+                if self.core.notification.take().is_some() {
+                    self.springs.set_targets(self.core.target());
+                    self.render_if_visible();
                 }
             }
             PlatformEvent::TrayExitRequested => {
@@ -491,7 +664,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
 
 fn main() -> Result<()> {
     enable_per_monitor_dpi_v2();
-    let _com = ComGuard::init()?;
+    let _ole = OleGuard::init()?;
 
     let config_path = default_config_path();
     let config: NotchConfig = ensure_and_load_config(&config_path).unwrap_or_default();
@@ -542,7 +715,10 @@ fn main() -> Result<()> {
         hovered: core.hovered,
         bars: visualizer.bars,
         osd: core.osd,
+        battery: core.battery,
         privacy: core.privacy,
+        timer: core.timer_snapshot(),
+        shelf: core.shelf_snapshot(),
         ..UiSnapshot::default()
     };
     renderer.render(&initial_snapshot, &core.theme)?;
