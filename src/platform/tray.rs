@@ -1,0 +1,92 @@
+use std::mem::size_of;
+
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, PostMessageW,
+    SetForegroundWindow, TrackPopupMenu, IDI_APPLICATION, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_APP, WM_NULL,
+};
+use windows::core::w;
+
+use crate::core::events::PlatformEvent;
+
+pub const WM_APP_TRAY: u32 = WM_APP + 2;
+
+const TRAY_UID: u32 = 1;
+const CMD_RELOAD: u32 = 1001;
+const CMD_EXIT: u32 = 1002;
+
+pub struct TrayIcon {
+    nid: NOTIFYICONDATAW,
+}
+
+impl TrayIcon {
+    pub fn add(hwnd: HWND) -> Self {
+        let mut sz_tip = [0u16; 128];
+        let encoded: Vec<u16> = "LY-NOTCH\0".encode_utf16().collect();
+        let len = encoded.len().min(sz_tip.len());
+        sz_tip[..len].copy_from_slice(&encoded[..len]);
+
+        let icon = unsafe { LoadIconW(None, IDI_APPLICATION).unwrap_or_default() };
+        let nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_UID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_APP_TRAY,
+            hIcon: icon,
+            szTip: sz_tip,
+            ..Default::default()
+        };
+
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+        }
+
+        Self { nid }
+    }
+
+    pub fn show_context_menu(hwnd: HWND) -> Option<PlatformEvent> {
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return None;
+            };
+
+            let _ = AppendMenuW(menu, MF_STRING, CMD_RELOAD as usize, w!("Reload Config"));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, w!("Exit"));
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(hwnd);
+
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                None,
+            );
+            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+
+            match cmd.0 as u32 {
+                CMD_RELOAD => Some(PlatformEvent::TrayReloadRequested),
+                CMD_EXIT => Some(PlatformEvent::TrayExitRequested),
+                _ => None,
+            }
+        }
+    }
+}
+
+impl Drop for TrayIcon {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_DELETE, &self.nid);
+        }
+    }
+}
