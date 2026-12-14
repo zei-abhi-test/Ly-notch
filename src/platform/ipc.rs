@@ -267,8 +267,7 @@ fn ipc_worker(stop_event: HANDLE, hwnd: HWND, event_tx: Sender<PlatformEvent>) {
                 }
                 SlotState::Reading => {
                     if res.is_ok() && transferred > 0 {
-                        let chunk = &slot.buf[..transferred as usize];
-                        process_ndjson_chunk(slot, chunk, hwnd, &event_tx);
+                        process_ndjson_chunk(slot, transferred as usize, hwnd, &event_tx);
                         if matches!(slot.begin_read(), ReadIssue::Closed) {
                             drop_slot = true;
                         }
@@ -298,14 +297,15 @@ fn ipc_worker(stop_event: HANDLE, hwnd: HWND, event_tx: Sender<PlatformEvent>) {
 
 fn process_ndjson_chunk(
     slot: &mut PipeSlot,
-    chunk: &[u8],
+    len: usize,
     hwnd: HWND,
     event_tx: &Sender<PlatformEvent>,
 ) {
-    if slot.line_acc.len() + chunk.len() > MAX_LINE_BYTES {
+    let chunk_len = len.min(slot.buf.len());
+    if slot.line_acc.len() + chunk_len > MAX_LINE_BYTES {
         slot.line_acc.clear();
     }
-    slot.line_acc.extend_from_slice(chunk);
+    slot.line_acc.extend_from_slice(&slot.buf[..chunk_len]);
 
     let mut emitted = false;
     while let Some(pos) = slot.line_acc.iter().position(|&b| b == b'\n') {
