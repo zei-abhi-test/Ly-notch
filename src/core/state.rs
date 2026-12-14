@@ -1,4 +1,9 @@
-use crate::core::config::NotchConfig;
+use std::collections::BTreeMap;
+
+use crate::core::activities::{
+    ActivityQueue, ActivityStatus, LiveActivityPayload, ScriptOutputPayload,
+};
+use crate::core::config::{parse_hex_color, NotchConfig};
 use crate::core::events::{MediaTrack, PlatformEvent, PlaybackState};
 
 pub const VISUALIZER_BARS: usize = 16;
@@ -95,6 +100,26 @@ pub struct PrivacyState {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ActivitySnapshot {
+    pub app: String,
+    pub title: String,
+    pub subtitle: String,
+    pub status: ActivityStatus,
+    pub progress: Option<f32>,
+    pub accent: Option<RgbaColor>,
+    pub total_active: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptPillSnapshot {
+    pub id: String,
+    pub icon: String,
+    pub text: String,
+    pub progress: Option<f32>,
+    pub urgent: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct UiSnapshot {
     pub width: f32,
     pub height: f32,
@@ -110,6 +135,8 @@ pub struct UiSnapshot {
     pub bars: [f32; VISUALIZER_BARS],
     pub osd: VolumeOsdState,
     pub privacy: PrivacyState,
+    pub activity: Option<ActivitySnapshot>,
+    pub script_pill: Option<ScriptPillSnapshot>,
 }
 
 impl Default for UiSnapshot {
@@ -129,6 +156,8 @@ impl Default for UiSnapshot {
             bars: [0.0; VISUALIZER_BARS],
             osd: VolumeOsdState::default(),
             privacy: PrivacyState::default(),
+            activity: None,
+            script_pill: None,
         }
     }
 }
@@ -155,6 +184,8 @@ pub struct NotchCore {
     pub media: MediaState,
     pub osd: VolumeOsdState,
     pub privacy: PrivacyState,
+    pub activities: ActivityQueue,
+    pub scripts: BTreeMap<String, ScriptOutputPayload>,
 }
 
 impl Default for NotchCore {
@@ -171,6 +202,8 @@ impl Default for NotchCore {
             media: MediaState::default(),
             osd: VolumeOsdState::default(),
             privacy: PrivacyState::default(),
+            activities: ActivityQueue::default(),
+            scripts: BTreeMap::new(),
         }
     }
 }
@@ -200,6 +233,22 @@ impl NotchCore {
                 width: 224.0,
                 height: 38.0,
                 corner_radius: 19.0,
+                content_opacity: 1.0,
+                offset_x: 0.0,
+            }
+        } else if self.activities.active_primary().is_some() {
+            PillTarget {
+                width: 268.0,
+                height: 44.0,
+                corner_radius: 22.0,
+                content_opacity: 1.0,
+                offset_x: 0.0,
+            }
+        } else if self.active_script_pill().is_some() {
+            PillTarget {
+                width: 220.0,
+                height: 34.0,
+                corner_radius: 17.0,
                 content_opacity: 1.0,
                 offset_x: 0.0,
             }
@@ -286,6 +335,50 @@ impl NotchCore {
         true
     }
 
+    pub fn apply_activity(&mut self, payload: LiveActivityPayload, now_ms: u64) {
+        self.activities.upsert(payload, now_ms);
+    }
+
+    pub fn prune_expired_activities(&mut self, now_ms: u64) -> bool {
+        self.activities.purge_expired(now_ms)
+    }
+
+    pub fn apply_script_output(&mut self, id: String, payload: Option<ScriptOutputPayload>) {
+        match payload {
+            Some(p) if !p.text.is_empty() || !p.icon.is_empty() => {
+                self.scripts.insert(id, p);
+            }
+            _ => {
+                self.scripts.remove(&id);
+            }
+        }
+    }
+
+    pub fn active_activity_snapshot(&self) -> Option<ActivitySnapshot> {
+        let act = self.activities.active_primary()?;
+        Some(ActivitySnapshot {
+            app: act.app.clone(),
+            title: act.title.clone(),
+            subtitle: act.subtitle.clone(),
+            status: act.status,
+            progress: act.progress,
+            accent: act.accent.as_deref().and_then(parse_hex_color),
+            total_active: self.activities.len(),
+        })
+    }
+
+    pub fn active_script_pill(&self) -> Option<ScriptPillSnapshot> {
+        let urgent = self.scripts.iter().find(|(_, v)| v.urgent);
+        let (id, item) = urgent.or_else(|| self.scripts.iter().next())?;
+        Some(ScriptPillSnapshot {
+            id: id.clone(),
+            icon: item.icon.clone(),
+            text: item.text.clone(),
+            progress: item.progress.map(|p| p.clamp(0.0, 1.0)),
+            urgent: item.urgent,
+        })
+    }
+
     pub fn apply_config(&mut self, config: NotchConfig) -> StateEffects {
         let was_visible = self.is_visible();
         self.theme = config.theme.to_theme_config();
@@ -298,6 +391,12 @@ impl NotchCore {
         if !config.modules.privacy_dots {
             self.privacy = PrivacyState::default();
         }
+        if !config.modules.ipc {
+            self.activities.clear();
+        }
+        self.scripts.retain(|id, _| {
+            config.script_modules.iter().any(|m| &m.id == id)
+        });
         self.config = config;
         let now_visible = self.is_visible();
         if !now_visible {
