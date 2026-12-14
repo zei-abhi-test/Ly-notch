@@ -20,7 +20,7 @@ struct VolumeCallback {
     event_tx: Sender<PlatformEvent>,
 }
 
-impl IAudioEndpointVolumeCallback_Impl for VolumeCallback {
+impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
     fn OnNotify(&self, pnotify: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
         if pnotify.is_null() {
             return Ok(());

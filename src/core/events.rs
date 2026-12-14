@@ -1,3 +1,5 @@
+use crate::core::activities::{LiveActivityPayload, ScriptOutputPayload};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackState {
     Stopped,
@@ -46,6 +48,12 @@ pub enum PlatformEvent {
         mic: bool,
     },
     OsdExpired,
+    ActivityReceived(LiveActivityPayload),
+    ActivityTick,
+    ScriptModuleUpdated {
+        id: String,
+        payload: Option<ScriptOutputPayload>,
+    },
     TrayReloadRequested,
     TrayExitRequested,
 }

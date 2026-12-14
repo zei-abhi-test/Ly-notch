@@ -31,7 +31,7 @@ struct CaptureSessionNotifier {
     signal_event: HANDLE,
 }
 
-impl IAudioSessionNotification_Impl for CaptureSessionNotifier {
+impl IAudioSessionNotification_Impl for CaptureSessionNotifier_Impl {
     fn OnSessionCreated(&self, _newsession: Option<&IAudioSessionControl>) -> windows::core::Result<()> {
         unsafe {
             let _ = SetEvent(self.signal_event);
@@ -45,7 +45,7 @@ struct CaptureSessionEvents {
     signal_event: HANDLE,
 }
 
-impl IAudioSessionEvents_Impl for CaptureSessionEvents {
+impl IAudioSessionEvents_Impl for CaptureSessionEvents_Impl {
     fn OnDisplayNameChanged(&self, _: &PCWSTR, _: *const GUID) -> windows::core::Result<()> {
         Ok(())
     }

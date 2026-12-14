@@ -6,6 +6,7 @@ mod ui;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
@@ -24,8 +25,10 @@ use crate::platform::display::{
     compute_notch_window_rect, enable_per_monitor_dpi_v2, select_target_monitor,
 };
 use crate::platform::fullscreen::FullscreenWatcher;
+use crate::platform::ipc::IpcServer;
 use crate::platform::media_smtc::SmtcMonitor;
 use crate::platform::privacy::PrivacyMonitor;
+use crate::platform::scripts::ScriptRunner;
 use crate::platform::volume_osd::VolumeOsdMonitor;
 use crate::platform::window::{run_event_loop, NotchAppHandler, NotchWindow};
 use crate::ui::geometry::{hit_test_pill, pill_rect_from_snapshot};
@@ -59,10 +62,16 @@ struct ModuleHandles {
     loopback: Option<AudioLoopbackMonitor>,
     volume_osd: Option<VolumeOsdMonitor>,
     privacy: Option<PrivacyMonitor>,
+    ipc: Option<IpcServer>,
+    scripts: Option<ScriptRunner>,
 }
 
 impl ModuleHandles {
     fn init_enabled(cfg: &NotchConfig, hwnd: HWND, tx: &Sender<PlatformEvent>) -> Self {
+        let scripts = (!cfg.script_modules.is_empty())
+            .then(|| ScriptRunner::start(&cfg.script_modules, hwnd, tx))
+            .filter(|r| !r.is_empty());
+
         Self {
             smtc: cfg.modules.media.then(|| SmtcMonitor::start(hwnd, tx.clone())),
             loopback: None,
@@ -76,13 +85,24 @@ impl ModuleHandles {
                 .privacy_dots
                 .then(|| PrivacyMonitor::start(hwnd, tx.clone()).ok())
                 .flatten(),
+            ipc: cfg
+                .modules
+                .ipc
+                .then(|| IpcServer::start(hwnd, tx.clone()).ok())
+                .flatten(),
+            scripts,
         }
     }
 
-    fn sync_loopback(&mut self, cfg: &NotchConfig, playback: PlaybackState, hwnd: HWND, tx: &Sender<PlatformEvent>) {
-        let should_run = cfg.modules.media
-            && cfg.modules.visualizer
-            && playback == PlaybackState::Playing;
+    fn sync_loopback(
+        &mut self,
+        cfg: &NotchConfig,
+        playback: PlaybackState,
+        hwnd: HWND,
+        tx: &Sender<PlatformEvent>,
+    ) {
+        let should_run =
+            cfg.modules.media && cfg.modules.visualizer && playback == PlaybackState::Playing;
 
         if should_run && self.loopback.is_none() {
             self.loopback = AudioLoopbackMonitor::start(hwnd, tx.clone()).ok();
@@ -102,11 +122,23 @@ struct AppState<'a> {
     fullscreen_watcher: &'a FullscreenWatcher,
     modules: ModuleHandles,
     config_path: PathBuf,
+    start_instant: Instant,
     bg_tx: Sender<PlatformEvent>,
     bg_rx: Receiver<PlatformEvent>,
 }
 
 impl<'a> AppState<'a> {
+    fn now_ms(&self) -> u64 {
+        self.start_instant.elapsed().as_millis() as u64
+    }
+
+    fn reschedule_activity_timer(&self) {
+        match self.core.activities.next_expiry_ms(self.now_ms()) {
+            Some(ms) => self.window.start_activity_timer(ms.min(u32::MAX as u64) as u32),
+            None => self.window.stop_activity_timer(),
+        }
+    }
+
     fn make_snapshot(&self) -> UiSnapshot {
         let base = self.springs.snapshot(self.core.hovered);
         let (title, artist, has_track) = match &self.core.media.track {
@@ -128,6 +160,8 @@ impl<'a> AppState<'a> {
             bars: self.visualizer.bars,
             osd: self.core.osd,
             privacy: self.core.privacy,
+            activity: self.core.active_activity_snapshot(),
+            script_pill: self.core.active_script_pill(),
         }
     }
 
@@ -184,7 +218,8 @@ impl<'a> AppState<'a> {
                     self.modules.smtc = None;
                     self.modules.loopback = None;
                     self.visualizer.set_stopped();
-                    self.renderer.update_album_art(None, self.core.media.art_revision + 1);
+                    self.renderer
+                        .update_album_art(None, self.core.media.art_revision + 1);
                 }
                 ModuleKind::Visualizer => {
                     self.modules.loopback = None;
@@ -196,6 +231,10 @@ impl<'a> AppState<'a> {
                 }
                 ModuleKind::PrivacyDots => {
                     self.modules.privacy = None;
+                }
+                ModuleKind::Ipc => {
+                    self.modules.ipc = None;
+                    self.window.stop_activity_timer();
                 }
                 _ => {}
             }
@@ -213,7 +252,19 @@ impl<'a> AppState<'a> {
                     self.modules.privacy =
                         PrivacyMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
                 }
+                ModuleKind::Ipc => {
+                    self.modules.ipc = IpcServer::start(self.window.hwnd, self.bg_tx.clone()).ok();
+                }
                 _ => {}
+            }
+        }
+
+        if new_cfg.script_modules != self.core.config.script_modules {
+            self.modules.scripts = None;
+            if !new_cfg.script_modules.is_empty() {
+                self.modules.scripts =
+                    Some(ScriptRunner::start(&new_cfg.script_modules, self.window.hwnd, &self.bg_tx))
+                        .filter(|r| !r.is_empty());
             }
         }
 
@@ -259,6 +310,9 @@ impl<'a> NotchAppHandler for AppState<'a> {
             }
             PlatformEvent::PointerClicked { x, y } => {
                 if !self.core.hovered || !self.core.is_visible() {
+                    return;
+                }
+                if self.core.activities.active_primary().is_some() {
                     return;
                 }
                 let logical_x = x / self.core.dpi_scale.max(0.5);
@@ -370,6 +424,39 @@ impl<'a> NotchAppHandler for AppState<'a> {
                     }
                 }
             }
+            PlatformEvent::ActivityReceived(payload) => {
+                if !self.core.config.modules.ipc {
+                    return;
+                }
+                let now = self.now_ms();
+                self.core.apply_activity(payload, now);
+                self.reschedule_activity_timer();
+                self.springs.set_targets(self.core.target());
+                if self.core.is_visible() {
+                    let snapshot = self.make_snapshot();
+                    let _ = self.renderer.render(&snapshot, &self.core.theme);
+                }
+            }
+            PlatformEvent::ActivityTick => {
+                let now = self.now_ms();
+                let changed = self.core.prune_expired_activities(now);
+                self.reschedule_activity_timer();
+                if changed {
+                    self.springs.set_targets(self.core.target());
+                    if self.core.is_visible() {
+                        let snapshot = self.make_snapshot();
+                        let _ = self.renderer.render(&snapshot, &self.core.theme);
+                    }
+                }
+            }
+            PlatformEvent::ScriptModuleUpdated { id, payload } => {
+                self.core.apply_script_output(id, payload);
+                self.springs.set_targets(self.core.target());
+                if self.core.is_visible() {
+                    let snapshot = self.make_snapshot();
+                    let _ = self.renderer.render(&snapshot, &self.core.theme);
+                }
+            }
             PlatformEvent::TrayExitRequested => {
                 self.core.handle_event(event);
                 self.window.close();
@@ -453,14 +540,10 @@ fn main() -> Result<()> {
         content_opacity: springs.content_opacity.value.clamp(0.0, 1.0),
         offset_x: springs.offset_x.value,
         hovered: core.hovered,
-        title: String::new(),
-        artist: String::new(),
-        playback: core.media.playback,
-        has_track: false,
-        art_revision: 0,
         bars: visualizer.bars,
         osd: core.osd,
         privacy: core.privacy,
+        ..UiSnapshot::default()
     };
     renderer.render(&initial_snapshot, &core.theme)?;
 
@@ -475,6 +558,7 @@ fn main() -> Result<()> {
         fullscreen_watcher: &fullscreen_watcher,
         modules,
         config_path,
+        start_instant: Instant::now(),
         bg_tx,
         bg_rx,
     };

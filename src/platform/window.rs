@@ -24,6 +24,7 @@ use crate::platform::tray::{TrayIcon, WM_APP_TRAY};
 
 pub const WM_APP_WAKE: u32 = WM_APP + 1;
 const OSD_TIMER_ID: usize = 1;
+const ACTIVITY_TIMER_ID: usize = 2;
 
 pub struct NotchWindow {
     pub hwnd: HWND,
@@ -140,6 +141,18 @@ impl NotchWindow {
     pub fn stop_osd_timer(&self) {
         unsafe {
             let _ = KillTimer(self.hwnd, OSD_TIMER_ID);
+        }
+    }
+
+    pub fn start_activity_timer(&self, duration_ms: u32) {
+        unsafe {
+            let _ = SetTimer(self.hwnd, ACTIVITY_TIMER_ID, duration_ms.max(1), None);
+        }
+    }
+
+    pub fn stop_activity_timer(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, ACTIVITY_TIMER_ID);
         }
     }
 }
@@ -259,6 +272,11 @@ unsafe extern "system" fn wnd_proc(
                     let _ = KillTimer(hwnd, OSD_TIMER_ID);
                 }
                 emit_event(hwnd, PlatformEvent::OsdExpired);
+            } else if wparam.0 == ACTIVITY_TIMER_ID {
+                unsafe {
+                    let _ = KillTimer(hwnd, ACTIVITY_TIMER_ID);
+                }
+                emit_event(hwnd, PlatformEvent::ActivityTick);
             }
             LRESULT(0)
         }
