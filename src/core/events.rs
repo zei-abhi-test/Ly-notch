@@ -23,6 +23,51 @@ pub enum MediaControlAction {
     Previous,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardKind {
+    Media,
+    Timer,
+    Activity,
+    Shelf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UiAction {
+    SelectCard(CardKind),
+    MediaPrev,
+    MediaPlayPause,
+    MediaNext,
+    MediaSeekRatio(f32),
+    TimerToggle,
+    TimerReset,
+    TimerAddMinute,
+    TimerToggleMode,
+    TimerSetPreset(u32),
+    TimerDismissAlert,
+    ShelfClear,
+    ShelfRemove(usize),
+    ShelfStartDragOut,
+    ActivityDismiss,
+    NotificationDismiss,
+    NotificationActivate,
+    VolumeScrollDelta(i16),
+    MicMuteToggle,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlatformCommand {
+    SmtcControl(MediaControlAction),
+    SmtcSeekRatio(f32),
+    SyncFocusTimer(Option<u32>),
+    PlayTimerChime,
+    StartShelfDragOut(Vec<PathBuf>),
+    AdjustVolumeSteps(i16),
+    ToggleMicMute,
+    DismissNotification,
+    ActivateNotification,
+    RenderNow,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationPill {
     pub app: String,
@@ -33,8 +78,11 @@ pub struct NotificationPill {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PlatformEvent {
     CursorMoved { x: f32, y: f32 },
+    PointerMove { x: f32, y: f32 },
     PointerDown { x: f32, y: f32 },
-    PointerClicked { x: f32, y: f32 },
+    PointerUp { x: f32, y: f32 },
+    PointerCancel,
+    MouseWheel { x: f32, y: f32, delta: i16 },
     DragOutRequested { x: f32, y: f32 },
     FullscreenChanged(bool),
     DpiChanged {
@@ -71,10 +119,11 @@ pub enum PlatformEvent {
         id: String,
         payload: Option<ScriptOutputPayload>,
     },
-    TimerSecondTick,
+    TimerTick,
     TrayToggleTimerRequested,
     ShelfDragState(bool),
     FilesDropped(Vec<PathBuf>),
+    #[cfg_attr(not(feature = "notifications-winrt"), allow(dead_code))]
     NotificationReceived(NotificationPill),
     NotificationExpired,
     TrayReloadRequested,

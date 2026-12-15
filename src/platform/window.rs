@@ -1,19 +1,23 @@
+use std::cell::Cell;
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
-use windows::Win32::Graphics::Gdi::HBRUSH;
+use windows::Win32::Graphics::Gdi::{ScreenToClient, HBRUSH};
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::INFINITE;
-use windows::Win32::UI::Input::KeyboardAndMouse::DragDetect;
+use windows::Win32::UI::Input::KeyboardAndMouse::{DragDetect, ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, KillTimer, MsgWaitForMultipleObjectsEx, PeekMessageW, PostQuitMessage,
-    RegisterClassExW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    GWLP_USERDATA, GWL_EXSTYLE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
+    PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HTCLIENT, IDC_ARROW,
+    IDC_HAND, MA_NOACTIVATE, MB_ICONINFORMATION, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{w, Result};
@@ -33,17 +37,23 @@ const NOTIFICATION_TIMER_ID: usize = 4;
 pub struct NotchWindow {
     pub hwnd: HWND,
     _tray: TrayIcon,
+    active_focus_interval: Cell<Option<u32>>,
+    arrow_cursor: HCURSOR,
+    hand_cursor: HCURSOR,
 }
 
 impl NotchWindow {
     pub fn create(x: i32, y: i32, width: i32, height: i32) -> Result<Self> {
         let hinstance = unsafe { GetModuleHandleW(None)? };
         let class_name = w!("LY-NOTCH");
+        let arrow_cursor = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
+        let hand_cursor = unsafe { LoadCursorW(None, IDC_HAND).unwrap_or_default() };
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinstance.into(),
+            hCursor: arrow_cursor,
             hbrBackground: HBRUSH::default(),
             lpszClassName: class_name,
             ..Default::default()
@@ -79,7 +89,13 @@ impl NotchWindow {
         register_mouse_raw_input(hwnd)?;
         let tray = TrayIcon::add(hwnd);
 
-        Ok(Self { hwnd, _tray: tray })
+        Ok(Self {
+            hwnd,
+            _tray: tray,
+            active_focus_interval: Cell::new(None),
+            arrow_cursor,
+            hand_cursor,
+        })
     }
 
     pub fn set_click_through(&self, transparent: bool) {
@@ -160,16 +176,21 @@ impl NotchWindow {
         }
     }
 
-    pub fn start_focus_timer(&self) {
-        unsafe {
-            let _ = SetTimer(self.hwnd, FOCUS_TIMER_ID, 1000, None);
+    pub fn sync_focus_timer(&self, interval_ms: Option<u32>) {
+        if self.active_focus_interval.get() == interval_ms {
+            return;
         }
-    }
-
-    pub fn stop_focus_timer(&self) {
         unsafe {
-            let _ = KillTimer(self.hwnd, FOCUS_TIMER_ID);
+            match interval_ms {
+                Some(ms) => {
+                    let _ = SetTimer(self.hwnd, FOCUS_TIMER_ID, ms.max(50), None);
+                }
+                None => {
+                    let _ = KillTimer(self.hwnd, FOCUS_TIMER_ID);
+                }
+            }
         }
+        self.active_focus_interval.set(interval_ms);
     }
 
     pub fn start_notification_timer(&self, duration_ms: u32) {
@@ -183,18 +204,39 @@ impl NotchWindow {
             let _ = KillTimer(self.hwnd, NOTIFICATION_TIMER_ID);
         }
     }
+
+    pub fn play_chime(&self) {
+        unsafe {
+            let _ = MessageBeep(MB_ICONINFORMATION);
+        }
+    }
+
+    pub fn apply_cursor(&self, pointer: bool) {
+        unsafe {
+            SetCursor(if pointer {
+                self.hand_cursor
+            } else {
+                self.arrow_cursor
+            });
+        }
+    }
 }
 
 pub trait NotchAppHandler {
     fn on_event(&mut self, event: PlatformEvent);
     fn on_wake(&mut self);
     fn on_frame(&mut self, dt: f32) -> bool;
+    fn should_drag_out_on_down(&self, x: f32, y: f32) -> bool;
+    fn is_pointer_cursor(&self) -> bool;
 }
 
 struct LoopBridge {
     handler: *mut c_void,
+    window: *const NotchWindow,
     dispatch: unsafe fn(*mut c_void, PlatformEvent),
     wake: unsafe fn(*mut c_void),
+    should_drag: unsafe fn(*mut c_void, f32, f32) -> bool,
+    pointer_cursor: unsafe fn(*mut c_void) -> bool,
 }
 
 unsafe fn dispatch_trampoline<H: NotchAppHandler>(ptr: *mut c_void, event: PlatformEvent) {
@@ -205,6 +247,14 @@ unsafe fn wake_trampoline<H: NotchAppHandler>(ptr: *mut c_void) {
     unsafe { &mut *(ptr as *mut H) }.on_wake();
 }
 
+unsafe fn should_drag_trampoline<H: NotchAppHandler>(ptr: *mut c_void, x: f32, y: f32) -> bool {
+    unsafe { &*(ptr as *const H) }.should_drag_out_on_down(x, y)
+}
+
+unsafe fn pointer_cursor_trampoline<H: NotchAppHandler>(ptr: *mut c_void) -> bool {
+    unsafe { &*(ptr as *const H) }.is_pointer_cursor()
+}
+
 pub fn run_event_loop<H: NotchAppHandler>(
     window: &NotchWindow,
     frame_waitable: HANDLE,
@@ -212,8 +262,11 @@ pub fn run_event_loop<H: NotchAppHandler>(
 ) {
     let mut bridge = LoopBridge {
         handler: (handler as *mut H) as *mut c_void,
+        window: window as *const NotchWindow,
         dispatch: dispatch_trampoline::<H>,
         wake: wake_trampoline::<H>,
+        should_drag: should_drag_trampoline::<H>,
+        pointer_cursor: pointer_cursor_trampoline::<H>,
     };
     unsafe {
         SetWindowLongPtrW(
@@ -282,6 +335,19 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                if let Some(bridge) = get_bridge(hwnd) {
+                    let pointer = unsafe { (bridge.pointer_cursor)(bridge.handler) };
+                    unsafe {
+                        (*bridge.window).apply_cursor(pointer);
+                    }
+                    return LRESULT(1);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_INPUT => {
             match read_raw_input(hwnd, lparam) {
                 Some(RawInputEvent::Mouse(x, y)) => {
@@ -294,39 +360,88 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_MOUSEMOVE => {
+            let (x, y) = unpack_lparam_xy(lparam);
+            emit_event(hwnd, PlatformEvent::PointerMove { x, y });
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            emit_event(hwnd, PlatformEvent::PointerDown { x, y });
-            let mut screen_pt = POINT::default();
-            if unsafe { GetCursorPos(&mut screen_pt) }.is_ok()
-                && unsafe { DragDetect(hwnd, screen_pt) }.as_bool()
-            {
-                emit_event(hwnd, PlatformEvent::DragOutRequested { x, y });
+            let (x, y) = unpack_lparam_xy(lparam);
+            let is_drag_item = get_bridge(hwnd)
+                .map(|b| unsafe { (b.should_drag)(b.handler, x, y) })
+                .unwrap_or(false);
+
+            if is_drag_item {
+                let mut screen_pt = POINT::default();
+                if unsafe { GetCursorPos(&mut screen_pt) }.is_ok()
+                    && unsafe { DragDetect(hwnd, screen_pt) }.as_bool()
+                {
+                    emit_event(hwnd, PlatformEvent::DragOutRequested { x, y });
+                } else {
+                    emit_event(hwnd, PlatformEvent::PointerDown { x, y });
+                    emit_event(hwnd, PlatformEvent::PointerUp { x, y });
+                }
+            } else {
+                unsafe {
+                    let _ = SetCapture(hwnd);
+                }
+                emit_event(hwnd, PlatformEvent::PointerDown { x, y });
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            emit_event(hwnd, PlatformEvent::PointerClicked { x, y });
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let (x, y) = unpack_lparam_xy(lparam);
+            emit_event(hwnd, PlatformEvent::PointerUp { x, y });
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            emit_event(hwnd, PlatformEvent::PointerCancel);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as u16) as i16;
+            let (sx, sy) = unpack_lparam_xy(lparam);
+            let mut pt = POINT {
+                x: sx as i32,
+                y: sy as i32,
+            };
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut pt);
+            }
+            emit_event(
+                hwnd,
+                PlatformEvent::MouseWheel {
+                    x: pt.x as f32,
+                    y: pt.y as f32,
+                    delta,
+                },
+            );
             LRESULT(0)
         }
         WM_TIMER => {
             match wparam.0 {
                 OSD_TIMER_ID => {
-                    unsafe { let _ = KillTimer(hwnd, OSD_TIMER_ID); }
+                    unsafe {
+                        let _ = KillTimer(hwnd, OSD_TIMER_ID);
+                    }
                     emit_event(hwnd, PlatformEvent::OsdExpired);
                 }
                 ACTIVITY_TIMER_ID => {
-                    unsafe { let _ = KillTimer(hwnd, ACTIVITY_TIMER_ID); }
+                    unsafe {
+                        let _ = KillTimer(hwnd, ACTIVITY_TIMER_ID);
+                    }
                     emit_event(hwnd, PlatformEvent::ActivityTick);
                 }
                 FOCUS_TIMER_ID => {
-                    emit_event(hwnd, PlatformEvent::TimerSecondTick);
+                    emit_event(hwnd, PlatformEvent::TimerTick);
                 }
                 NOTIFICATION_TIMER_ID => {
-                    unsafe { let _ = KillTimer(hwnd, NOTIFICATION_TIMER_ID); }
+                    unsafe {
+                        let _ = KillTimer(hwnd, NOTIFICATION_TIMER_ID);
+                    }
                     emit_event(hwnd, PlatformEvent::NotificationExpired);
                 }
                 _ => {}
@@ -378,24 +493,33 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn emit_event(hwnd: HWND, event: PlatformEvent) {
+fn unpack_lparam_xy(lparam: LPARAM) -> (f32, f32) {
+    let x = ((lparam.0 & 0xFFFF) as u16) as i16 as f32;
+    let y = (((lparam.0 >> 16) & 0xFFFF) as u16) as i16 as f32;
+    (x, y)
+}
+
+fn get_bridge(hwnd: HWND) -> Option<&'static mut LoopBridge> {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut c_void;
     if ptr.is_null() {
-        return;
+        None
+    } else {
+        Some(unsafe { &mut *(ptr as *mut LoopBridge) })
     }
-    let bridge = unsafe { &mut *(ptr as *mut LoopBridge) };
-    unsafe {
-        (bridge.dispatch)(bridge.handler, event);
+}
+
+fn emit_event(hwnd: HWND, event: PlatformEvent) {
+    if let Some(bridge) = get_bridge(hwnd) {
+        unsafe {
+            (bridge.dispatch)(bridge.handler, event);
+        }
     }
 }
 
 fn emit_wake(hwnd: HWND) {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut c_void;
-    if ptr.is_null() {
-        return;
-    }
-    let bridge = unsafe { &mut *(ptr as *mut LoopBridge) };
-    unsafe {
-        (bridge.wake)(bridge.handler);
+    if let Some(bridge) = get_bridge(hwnd) {
+        unsafe {
+            (bridge.wake)(bridge.handler);
+        }
     }
 }

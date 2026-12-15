@@ -1,12 +1,16 @@
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use crate::core::activities::{
     ActivityQueue, ActivityStatus, LiveActivityPayload, ScriptOutputPayload,
 };
 use crate::core::config::{parse_hex_color, NotchConfig};
-use crate::core::events::{MediaTrack, NotificationPill, PlatformEvent, PlaybackState};
+use crate::core::events::{
+    CardKind, MediaControlAction, MediaTrack, NotificationPill, PlatformCommand, PlatformEvent,
+    PlaybackState, UiAction,
+};
 use crate::core::shelf::FileShelf;
-use crate::core::timer::{FocusTimer, TimerStatus};
+use crate::core::timer::{FocusTimer, TimerMode, TimerStatus};
 
 pub const VISUALIZER_BARS: usize = 16;
 
@@ -66,6 +70,7 @@ pub struct MediaState {
     pub track: Option<MediaTrack>,
     pub playback: PlaybackState,
     pub art_revision: u64,
+    pub position_ratio: f32,
 }
 
 impl Default for MediaState {
@@ -74,6 +79,7 @@ impl Default for MediaState {
             track: None,
             playback: PlaybackState::Stopped,
             art_revision: 0,
+            position_ratio: 0.0,
         }
     }
 }
@@ -149,8 +155,9 @@ pub struct ScriptPillSnapshot {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimerSnapshot {
+    pub mode: TimerMode,
     pub status: TimerStatus,
-    pub remaining_secs: u32,
+    pub alert_active: bool,
     pub progress: f32,
     pub formatted: String,
 }
@@ -169,11 +176,14 @@ pub struct UiSnapshot {
     pub content_opacity: f32,
     pub offset_x: f32,
     pub hovered: bool,
+    pub active_card: CardKind,
+    pub available_cards: Vec<CardKind>,
     pub title: String,
     pub artist: String,
     pub playback: PlaybackState,
     pub has_track: bool,
     pub art_revision: u64,
+    pub media_position_ratio: f32,
     pub bars: [f32; VISUALIZER_BARS],
     pub osd: SystemOsdState,
     pub battery: BatteryState,
@@ -195,11 +205,14 @@ impl Default for UiSnapshot {
             content_opacity: 0.0,
             offset_x: 0.0,
             hovered: false,
+            active_card: CardKind::Timer,
+            available_cards: vec![CardKind::Timer],
             title: String::new(),
             artist: String::new(),
             playback: PlaybackState::Stopped,
             has_track: false,
             art_revision: 0,
+            media_position_ratio: 0.0,
             bars: [0.0; VISUALIZER_BARS],
             osd: SystemOsdState::default(),
             battery: BatteryState::default(),
@@ -207,10 +220,11 @@ impl Default for UiSnapshot {
             activity: None,
             script_pill: None,
             timer: TimerSnapshot {
+                mode: default_timer.mode,
                 status: default_timer.status,
-                remaining_secs: default_timer.remaining_secs,
+                alert_active: default_timer.alert_active,
                 progress: 0.0,
-                formatted: default_timer.formatted_mm_ss(),
+                formatted: default_timer.formatted(),
             },
             shelf: ShelfSnapshot::default(),
             notification: None,
@@ -225,8 +239,8 @@ pub struct StateEffects {
     pub visible: bool,
 }
 
-pub const CANVAS_MAX_WIDTH: f32 = 420.0;
-pub const CANVAS_MAX_HEIGHT: f32 = 140.0;
+pub const CANVAS_MAX_WIDTH: f32 = 440.0;
+pub const CANVAS_MAX_HEIGHT: f32 = 160.0;
 pub const TOP_PADDING: f32 = 8.0;
 
 #[derive(Debug, Clone)]
@@ -246,6 +260,7 @@ pub struct NotchCore {
     pub timer: FocusTimer,
     pub shelf: FileShelf,
     pub notification: Option<NotificationPill>,
+    pub active_card: Option<CardKind>,
 }
 
 impl Default for NotchCore {
@@ -268,11 +283,58 @@ impl Default for NotchCore {
             timer: FocusTimer::default(),
             shelf: FileShelf::default(),
             notification: None,
+            active_card: None,
         }
     }
 }
 
 impl NotchCore {
+    pub fn available_cards(&self) -> Vec<CardKind> {
+        let mut cards = Vec::new();
+        if self.config.modules.media
+            && (self.media.track.is_some() || self.media.playback != PlaybackState::Stopped)
+        {
+            cards.push(CardKind::Media);
+        }
+        if self.config.modules.timer {
+            cards.push(CardKind::Timer);
+        }
+        if self.config.modules.ipc && !self.activities.is_empty() {
+            cards.push(CardKind::Activity);
+        }
+        if self.config.modules.file_shelf && (!self.shelf.is_empty() || self.shelf.drag_hovering) {
+            cards.push(CardKind::Shelf);
+        }
+        if cards.is_empty() {
+            cards.push(CardKind::Timer);
+        }
+        cards
+    }
+
+    pub fn resolved_card(&self) -> CardKind {
+        let cards = self.available_cards();
+        if self.shelf.drag_hovering && cards.contains(&CardKind::Shelf) {
+            return CardKind::Shelf;
+        }
+        if self.timer.alert_active && cards.contains(&CardKind::Timer) {
+            return CardKind::Timer;
+        }
+        if let Some(selected) = self.active_card {
+            if cards.contains(&selected) {
+                return selected;
+            }
+        }
+        if cards.contains(&CardKind::Activity) {
+            CardKind::Activity
+        } else if cards.contains(&CardKind::Media) {
+            CardKind::Media
+        } else if cards.contains(&CardKind::Shelf) {
+            CardKind::Shelf
+        } else {
+            cards[0]
+        }
+    }
+
     pub fn target(&self) -> PillTarget {
         if !self.is_visible() {
             return PillTarget {
@@ -285,15 +347,18 @@ impl NotchCore {
         }
 
         if self.hovered || self.shelf.drag_hovering {
-            let height = if !self.shelf.is_empty() || self.shelf.drag_hovering {
-                104.0
-            } else {
-                96.0
-            };
             PillTarget {
-                width: 360.0,
-                height,
+                width: 380.0,
+                height: 118.0,
                 corner_radius: self.theme.corner_radius_expanded,
+                content_opacity: 1.0,
+                offset_x: 0.0,
+            }
+        } else if self.timer.alert_active {
+            PillTarget {
+                width: 280.0,
+                height: 44.0,
+                corner_radius: 22.0,
                 content_opacity: 1.0,
                 offset_x: 0.0,
             }
@@ -323,7 +388,7 @@ impl NotchCore {
             }
         } else if self.timer.is_visible_badge() {
             PillTarget {
-                width: 196.0,
+                width: 204.0,
                 height: 34.0,
                 corner_radius: 17.0,
                 content_opacity: 1.0,
@@ -358,16 +423,10 @@ impl NotchCore {
         }
     }
 
-    /// Returns `false` when `hidden_fullscreen && config.general.hide_in_fullscreen`,
-    /// and `true` otherwise.
     pub fn is_visible(&self) -> bool {
         !(self.hidden_fullscreen && self.config.general.hide_in_fullscreen)
     }
 
-    /// Update fullscreen state and return transition effects:
-    /// - Recompute visibility (`before` vs `after`) using `is_visible()`.
-    /// - If the notch becomes hidden, force `hovered = false` and set `targets_changed = true`
-    ///   when `hovered` changed.
     pub fn apply_fullscreen(&mut self, fullscreen: bool) -> StateEffects {
         let before = self.is_visible();
         self.hidden_fullscreen = fullscreen;
@@ -386,9 +445,6 @@ impl NotchCore {
         }
     }
 
-    /// Update hover state and return transition effects:
-    /// - When `!self.is_visible()`, ignore hover (`hovered` stays `false`).
-    /// - Otherwise update `hovered` and set `targets_changed = true` only if it changed.
     pub fn apply_hover(&mut self, hovered: bool) -> StateEffects {
         if !self.is_visible() {
             return StateEffects {
@@ -405,6 +461,114 @@ impl NotchCore {
             visibility_changed: false,
             visible: true,
         }
+    }
+
+    pub fn handle_action(&mut self, action: UiAction, now: Instant) -> Vec<PlatformCommand> {
+        let mut cmds = Vec::new();
+        match action {
+            UiAction::SelectCard(card) => {
+                self.active_card = Some(card);
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::MediaPrev => {
+                cmds.push(PlatformCommand::SmtcControl(MediaControlAction::Previous));
+            }
+            UiAction::MediaPlayPause => {
+                cmds.push(PlatformCommand::SmtcControl(
+                    MediaControlAction::TogglePlayPause,
+                ));
+            }
+            UiAction::MediaNext => {
+                cmds.push(PlatformCommand::SmtcControl(MediaControlAction::Next));
+            }
+            UiAction::MediaSeekRatio(ratio) => {
+                self.media.position_ratio = ratio.clamp(0.0, 1.0);
+                cmds.push(PlatformCommand::SmtcSeekRatio(self.media.position_ratio));
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::TimerToggle => {
+                self.timer.toggle_start_pause(now);
+                self.active_card = Some(CardKind::Timer);
+                cmds.push(PlatformCommand::SyncFocusTimer(self.timer.recommended_tick_ms()));
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::TimerReset => {
+                self.timer.reset();
+                self.active_card = Some(CardKind::Timer);
+                cmds.push(PlatformCommand::SyncFocusTimer(self.timer.recommended_tick_ms()));
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::TimerAddMinute => {
+                self.timer.add_minute(now);
+                self.active_card = Some(CardKind::Timer);
+                cmds.push(PlatformCommand::SyncFocusTimer(self.timer.recommended_tick_ms()));
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::TimerToggleMode => {
+                self.timer.toggle_mode(now);
+                self.active_card = Some(CardKind::Timer);
+                cmds.push(PlatformCommand::SyncFocusTimer(self.timer.recommended_tick_ms()));
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::TimerSetPreset(minutes) => {
+                self.timer.set_preset_minutes(minutes, now);
+                self.active_card = Some(CardKind::Timer);
+                cmds.push(PlatformCommand::SyncFocusTimer(self.timer.recommended_tick_ms()));
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::TimerDismissAlert => {
+                self.timer.dismiss_alert();
+                cmds.push(PlatformCommand::SyncFocusTimer(self.timer.recommended_tick_ms()));
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::ShelfClear => {
+                self.shelf.clear();
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::ShelfRemove(idx) => {
+                self.shelf.remove_at(idx);
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::ShelfStartDragOut => {
+                if !self.shelf.is_empty() {
+                    cmds.push(PlatformCommand::StartShelfDragOut(self.shelf.items.clone()));
+                }
+            }
+            UiAction::ActivityDismiss => {
+                if let Some(primary) = self.activities.active_primary() {
+                    let id = primary.id.clone();
+                    self.activities.items.retain(|item| item.id != id);
+                    cmds.push(PlatformCommand::RenderNow);
+                }
+            }
+            UiAction::NotificationDismiss => {
+                self.notification = None;
+                cmds.push(PlatformCommand::DismissNotification);
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::NotificationActivate => {
+                self.notification = None;
+                cmds.push(PlatformCommand::ActivateNotification);
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::VolumeScrollDelta(delta) => {
+                cmds.push(PlatformCommand::AdjustVolumeSteps(delta));
+            }
+            UiAction::MicMuteToggle => {
+                cmds.push(PlatformCommand::ToggleMicMute);
+            }
+        }
+        cmds
+    }
+
+    pub fn sync_timer(&mut self, now: Instant) -> Vec<PlatformCommand> {
+        let completed = self.timer.sync(now);
+        let mut cmds = vec![PlatformCommand::RenderNow];
+        if completed {
+            cmds.push(PlatformCommand::SyncFocusTimer(None));
+            cmds.push(PlatformCommand::PlayTimerChime);
+        }
+        cmds
     }
 
     pub fn apply_media_metadata(&mut self, track: Option<MediaTrack>) -> bool {
@@ -509,10 +673,11 @@ impl NotchCore {
 
     pub fn timer_snapshot(&self) -> TimerSnapshot {
         TimerSnapshot {
+            mode: self.timer.mode,
             status: self.timer.status,
-            remaining_secs: self.timer.remaining_secs,
+            alert_active: self.timer.alert_active,
             progress: self.timer.progress(),
-            formatted: self.timer.formatted_mm_ss(),
+            formatted: self.timer.formatted(),
         }
     }
 
@@ -595,6 +760,8 @@ impl NotchCore {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -644,5 +811,31 @@ mod tests {
         assert!(exit_fx.visibility_changed);
         assert!(exit_fx.visible);
         assert!(core.is_visible());
+    }
+
+    #[test]
+    fn action_loop_selects_timer_even_with_active_media() {
+        let t0 = Instant::now();
+        let mut core = NotchCore::default();
+        core.apply_media_metadata(Some(MediaTrack {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album_art: None,
+        }));
+        core.apply_playback(PlaybackState::Paused);
+
+        assert!(core.available_cards().contains(&CardKind::Timer));
+        let cmds = core.handle_action(UiAction::SelectCard(CardKind::Timer), t0);
+        assert_eq!(core.resolved_card(), CardKind::Timer);
+        assert!(cmds.contains(&PlatformCommand::RenderNow));
+
+        let cmds = core.handle_action(UiAction::TimerSetPreset(1), t0);
+        assert!(core.timer.is_running());
+        assert!(cmds.contains(&PlatformCommand::SyncFocusTimer(Some(1000))));
+
+        let tick_cmds = core.sync_timer(t0 + Duration::from_secs(61));
+        assert!(core.timer.alert_active);
+        assert!(tick_cmds.contains(&PlatformCommand::SyncFocusTimer(None)));
+        assert!(tick_cmds.contains(&PlatformCommand::PlayTimerChime));
     }
 }
