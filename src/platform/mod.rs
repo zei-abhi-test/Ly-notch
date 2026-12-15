@@ -1,3 +1,4 @@
+pub mod audio_devices;
 pub mod audio_loopback;
 pub mod config_watcher;
 pub mod display;
