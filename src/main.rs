@@ -18,6 +18,7 @@ use crate::core::state::{
     NotchCore, StateEffects, TransientAlert, UiSnapshot, CANVAS_MAX_HEIGHT, CANVAS_MAX_WIDTH,
     TOP_PADDING,
 };
+use crate::platform::audio_devices::AudioDeviceMonitor;
 use crate::platform::audio_loopback::AudioLoopbackMonitor;
 use crate::platform::config_watcher::{
     default_config_path, ensure_and_load_config, ConfigWatcher,
@@ -67,6 +68,7 @@ struct ModuleHandles {
     smtc: Option<SmtcMonitor>,
     loopback: Option<AudioLoopbackMonitor>,
     volume_osd: Option<VolumeOsdMonitor>,
+    audio_devices: Option<AudioDeviceMonitor>,
     system_osd: Option<SystemOsdMonitor>,
     privacy: Option<PrivacyMonitor>,
     ipc: Option<IpcServer>,
@@ -91,6 +93,11 @@ impl ModuleHandles {
                 .modules
                 .system_osd
                 .then(|| VolumeOsdMonitor::start(hwnd, tx.clone()).ok())
+                .flatten(),
+            audio_devices: cfg
+                .modules
+                .system_osd
+                .then(|| AudioDeviceMonitor::start(hwnd, tx.clone()).ok())
                 .flatten(),
             system_osd: cfg
                 .modules
@@ -179,6 +186,7 @@ impl<'a> AppState<'a> {
             None => (String::new(), String::new(), false),
         };
         let (primary_compact, _) = self.core.resolve_compact_slots();
+        let (media_elapsed_text, media_duration_text) = self.core.media.formatted_times();
         UiSnapshot {
             width: base.width,
             height: base.height,
@@ -199,6 +207,11 @@ impl<'a> AppState<'a> {
             has_track,
             art_revision: self.core.media.art_revision,
             media_position_ratio: self.core.media.position_ratio,
+            media_source_app: self.core.media.source_app.clone(),
+            media_session_count: self.core.media.session_count,
+            media_session_index: self.core.media.active_session_index,
+            media_elapsed_text,
+            media_duration_text,
             bars: self.visualizer.bars,
             active_alert: self.core.active_alert.clone(),
             battery: self.core.battery,
@@ -228,8 +241,15 @@ impl<'a> AppState<'a> {
                         smtc.send_control(action);
                     }
                 }
-                PlatformCommand::SmtcSeekRatio(_) => {
-                    // Phase C wires TryChangePlaybackPositionAsync on SMTC timeline.
+                PlatformCommand::SmtcSeekRatio(ratio) => {
+                    if let Some(ref smtc) = self.modules.smtc {
+                        smtc.send_seek_ratio(ratio);
+                    }
+                }
+                PlatformCommand::SmtcCycleSession => {
+                    if let Some(ref smtc) = self.modules.smtc {
+                        smtc.cycle_session();
+                    }
                 }
                 PlatformCommand::SyncFocusTimer(interval) => {
                     self.window.sync_focus_timer(interval);
@@ -246,8 +266,15 @@ impl<'a> AppState<'a> {
                 PlatformCommand::StartShelfDragOut(paths) => {
                     let _ = start_drag_out(&paths);
                 }
-                PlatformCommand::AdjustVolumeSteps(_) | PlatformCommand::ToggleMicMute => {
-                    // Phase C wires CoreAudio render volume stepping & capture mute toggle.
+                PlatformCommand::AdjustVolumeSteps(delta) => {
+                    if let Some(ref vo) = self.modules.volume_osd {
+                        vo.adjust_volume_steps(delta);
+                    }
+                }
+                PlatformCommand::ToggleMicMute => {
+                    if let Some(ref vo) = self.modules.volume_osd {
+                        vo.toggle_mic_mute();
+                    }
                 }
                 PlatformCommand::DismissNotification | PlatformCommand::ActivateNotification => {
                     self.springs.set_targets(self.core.target());
@@ -318,6 +345,7 @@ impl<'a> AppState<'a> {
                     self.modules.smtc = None;
                     self.modules.loopback = None;
                     self.visualizer.set_stopped();
+                    self.window.sync_media_timer(false);
                     self.renderer
                         .update_album_art(None, self.core.media.art_revision + 1);
                 }
@@ -327,6 +355,7 @@ impl<'a> AppState<'a> {
                 }
                 ModuleKind::SystemOsd => {
                     self.modules.volume_osd = None;
+                    self.modules.audio_devices = None;
                     self.modules.system_osd = None;
                     let _ = set_keyboard_raw_input(self.window.hwnd, false);
                     self.window.sync_alert_timer(None);
@@ -358,6 +387,8 @@ impl<'a> AppState<'a> {
                     let _ = set_keyboard_raw_input(self.window.hwnd, true);
                     self.modules.volume_osd =
                         VolumeOsdMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
+                    self.modules.audio_devices =
+                        AudioDeviceMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
                     self.modules.system_osd =
                         SystemOsdMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
                 }
@@ -545,12 +576,72 @@ impl<'a> NotchAppHandler for AppState<'a> {
                         self.window.hwnd,
                         &self.bg_tx,
                     );
+                    self.window.sync_media_timer(
+                        self.core.config.modules.media
+                            && playback == PlaybackState::Playing
+                            && self.core.media.duration_ms > 0,
+                    );
                     if playback != PlaybackState::Playing {
                         self.visualizer.set_stopped();
                     }
                     self.springs.set_targets(self.core.target());
                     self.render_if_visible();
                 }
+            }
+            PlatformEvent::MediaTimeline {
+                position_ms,
+                duration_ms,
+            } => {
+                let changed = self.core.apply_media_timeline(position_ms, duration_ms);
+                self.window.sync_media_timer(
+                    self.core.config.modules.media
+                        && self.core.media.playback == PlaybackState::Playing
+                        && self.core.media.duration_ms > 0,
+                );
+                if changed {
+                    self.springs.set_targets(self.core.target());
+                    self.render_if_visible();
+                }
+            }
+            PlatformEvent::MediaTick => {
+                if self.core.tick_media_second() {
+                    self.render_if_visible();
+                }
+            }
+            PlatformEvent::MediaSessionsChanged {
+                count,
+                active_index,
+                app_name,
+            } => {
+                if self.core.apply_media_sessions(count, active_index, app_name) {
+                    self.render_if_visible();
+                }
+            }
+            PlatformEvent::AudioOutputChanged {
+                device_name,
+                is_bluetooth,
+            } => {
+                if let Some(ref mut vo) = self.modules.volume_osd {
+                    vo.rebind_default_render();
+                }
+                if !self.core.config.modules.system_osd {
+                    return;
+                }
+                if let Some(dur) = self
+                    .core
+                    .apply_audio_output_changed(device_name, is_bluetooth)
+                {
+                    self.window.sync_alert_timer(Some(dur));
+                }
+                self.springs.set_targets(self.core.target());
+                self.render_if_visible();
+            }
+            PlatformEvent::MicMuteChanged { muted } => {
+                if let Some(dur) = self.core.apply_mic_mute(muted) {
+                    self.window.sync_alert_timer(Some(dur));
+                }
+                self.springs.set_targets(self.core.target());
+                self.render_if_visible();
             }
             PlatformEvent::AudioPcmFrame {
                 samples,

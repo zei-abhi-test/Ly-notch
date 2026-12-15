@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
     WICConvertBitmapSource, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
@@ -64,6 +64,7 @@ pub struct Renderer {
     center_format: IDWriteTextFormat,
     wic_factory: IWICImagingFactory,
     album_bitmap: Option<ID2D1Bitmap1>,
+    album_accent: Option<RgbaColor>,
     last_art_revision: u64,
     swap_chain: IDXGISwapChain1,
     frame_waitable: HANDLE,
@@ -229,6 +230,7 @@ impl Renderer {
             center_format,
             wic_factory,
             album_bitmap: None,
+            album_accent: None,
             last_art_revision: 0,
             swap_chain,
             frame_waitable,
@@ -257,8 +259,17 @@ impl Renderer {
             return;
         }
         self.last_art_revision = revision;
-        self.album_bitmap =
-            bytes.and_then(|raw| decode_wic_bitmap(&self.wic_factory, &self.d2d_context, raw));
+        match bytes.and_then(|raw| decode_wic_bitmap_and_accent(&self.wic_factory, &self.d2d_context, raw))
+        {
+            Some((bmp, accent)) => {
+                self.album_bitmap = Some(bmp);
+                self.album_accent = accent;
+            }
+            None => {
+                self.album_bitmap = None;
+                self.album_accent = None;
+            }
+        }
     }
 
     pub fn resize_and_set_dpi(&mut self, width_px: u32, height_px: u32, dpi: f32) -> Result<()> {
@@ -548,8 +559,13 @@ impl Renderer {
         let cy = py + if snapshot.hovered { 18.0 } else { ph * 0.5 };
         if snapshot.privacy.mic_active {
             let dot_rect = RectF::new(right - 8.0, cy - 5.0, 10.0, 10.0);
+            let mic_color = if snapshot.privacy.mic_muted {
+                RgbaColor::from_rgb_u8(0xEF, 0x44, 0x44)
+            } else {
+                MIC_DOT_COLOR
+            };
             unsafe {
-                self.dot_brush.SetColor(&to_d2d_color(MIC_DOT_COLOR, 1.0));
+                self.dot_brush.SetColor(&to_d2d_color(mic_color, 1.0));
                 let dot = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: right - 6.0,
@@ -560,7 +576,12 @@ impl Renderer {
                     radiusX: 3.0,
                     radiusY: 3.0,
                 };
-                self.d2d_context.FillRoundedRectangle(&dot, &self.dot_brush);
+                if snapshot.privacy.mic_muted {
+                    self.d2d_context
+                        .DrawRoundedRectangle(&dot, &self.dot_brush, 1.4, None);
+                } else {
+                    self.d2d_context.FillRoundedRectangle(&dot, &self.dot_brush);
+                }
             }
             if snapshot.hovered {
                 hits.push(HitRegion {
@@ -725,6 +746,7 @@ impl Renderer {
         }
 
         if snapshot.playback == PlaybackState::Playing {
+            let vis_color = self.album_accent.unwrap_or(theme.accent);
             let base_x = pill.x + pill.width - 28.0;
             let cy = pill.y + pill.height * 0.5;
             for (i, &val) in snapshot.bars.iter().take(4).enumerate() {
@@ -741,8 +763,10 @@ impl Renderer {
                     radiusY: 1.25,
                 };
                 unsafe {
+                    self.dot_brush
+                        .SetColor(&to_d2d_color(vis_color, snapshot.content_opacity.max(0.85)));
                     self.d2d_context
-                        .FillRoundedRectangle(&bar, &self.accent_brush);
+                        .FillRoundedRectangle(&bar, &self.dot_brush);
                 }
             }
         }
@@ -1130,8 +1154,61 @@ impl Renderer {
             );
         }
 
+        let media_accent = self.album_accent.unwrap_or(theme.accent);
+
+        if snapshot.media_session_count > 1 {
+            let label = format!(
+                "{} {}/{}",
+                if snapshot.media_source_app.is_empty() {
+                    "App"
+                } else {
+                    snapshot.media_source_app.as_str()
+                },
+                snapshot.media_session_index + 1,
+                snapshot.media_session_count
+            );
+            unsafe {
+                self.draw_button(
+                    ControlId::MediaSessionSwitch,
+                    RectF::new(pill.x + pill.width - 104.0, pill.y + 10.0, 72.0, 18.0),
+                    9.0,
+                    &label,
+                    false,
+                    snapshot.content_opacity,
+                    theme,
+                    UiAction::MediaCycleSession,
+                    false,
+                    hits,
+                );
+            }
+        } else if !snapshot.media_source_app.is_empty() {
+            let app_w: Vec<u16> = snapshot.media_source_app.encode_utf16().collect();
+            let app_r = D2D_RECT_F {
+                left: pill.x + pill.width - 104.0,
+                top: pill.y + 10.0,
+                right: pill.x + pill.width - 28.0,
+                bottom: pill.y + 28.0,
+            };
+            unsafe {
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity * 0.55));
+                self.d2d_context.DrawText(
+                    &app_w,
+                    &self.subtitle_format,
+                    &app_r,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
         let vis_x = pill.x + 78.0;
         let vis_bottom = pill.y + pill.height - 24.0;
+        unsafe {
+            self.dot_brush
+                .SetColor(&to_d2d_color(media_accent, snapshot.content_opacity.max(0.85)));
+        }
         for (i, &val) in snapshot.bars.iter().take(VISUALIZER_BARS).enumerate() {
             let bar_h = 3.0 + val.clamp(0.0, 1.0) * 16.0;
             let bx = vis_x + (i as f32) * 9.5;
@@ -1147,11 +1224,60 @@ impl Renderer {
             };
             unsafe {
                 self.d2d_context
-                    .FillRoundedRectangle(&bar, &self.accent_brush);
+                    .FillRoundedRectangle(&bar, &self.dot_brush);
             }
         }
 
-        let seek_rect = RectF::new(pill.x + 14.0, pill.y + pill.height - 16.0, pill.width - 28.0, 10.0);
+        let has_duration = !snapshot.media_duration_text.is_empty();
+        let seek_left = if has_duration { pill.x + 48.0 } else { pill.x + 14.0 };
+        let seek_right = if has_duration {
+            pill.x + pill.width - 48.0
+        } else {
+            pill.x + pill.width - 14.0
+        };
+        if has_duration {
+            let ew: Vec<u16> = snapshot.media_elapsed_text.encode_utf16().collect();
+            let dw: Vec<u16> = snapshot.media_duration_text.encode_utf16().collect();
+            let er = D2D_RECT_F {
+                left: pill.x + 12.0,
+                top: pill.y + pill.height - 19.0,
+                right: seek_left - 4.0,
+                bottom: pill.y + pill.height - 5.0,
+            };
+            let dr = D2D_RECT_F {
+                left: seek_right + 4.0,
+                top: pill.y + pill.height - 19.0,
+                right: pill.x + pill.width - 12.0,
+                bottom: pill.y + pill.height - 5.0,
+            };
+            unsafe {
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity * 0.65));
+                self.d2d_context.DrawText(
+                    &ew,
+                    &self.center_format,
+                    &er,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                self.d2d_context.DrawText(
+                    &dw,
+                    &self.center_format,
+                    &dr,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        let seek_rect = RectF::new(
+            seek_left,
+            pill.y + pill.height - 16.0,
+            (seek_right - seek_left).max(20.0),
+            10.0,
+        );
         let track_y = seek_rect.y + 3.0;
         let seek_track = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
@@ -1176,8 +1302,10 @@ impl Renderer {
         unsafe {
             self.d2d_context
                 .FillRoundedRectangle(&seek_track, &self.surface_brush);
+            self.dot_brush
+                .SetColor(&to_d2d_color(media_accent, snapshot.content_opacity));
             self.d2d_context
-                .FillRoundedRectangle(&seek_fill, &self.accent_brush);
+                .FillRoundedRectangle(&seek_fill, &self.dot_brush);
         }
         hits.push(HitRegion {
             id: ControlId::MediaSeekBar,
@@ -1864,11 +1992,11 @@ impl Drop for Renderer {
     }
 }
 
-fn decode_wic_bitmap(
+fn decode_wic_bitmap_and_accent(
     wic: &IWICImagingFactory,
     ctx: &ID2D1DeviceContext,
     raw: &[u8],
-) -> Option<ID2D1Bitmap1> {
+) -> Option<(ID2D1Bitmap1, Option<RgbaColor>)> {
     unsafe {
         let stream = wic.CreateStream().ok()?;
         stream.InitializeFromMemory(raw).ok()?;
@@ -1876,9 +2004,78 @@ fn decode_wic_bitmap(
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
             .ok()?;
         let frame = decoder.GetFrame(0).ok()?;
-        let converted = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame).ok()?;
-        ctx.CreateBitmapFromWicBitmap(&converted, None).ok()
+        let converted: IWICBitmapSource =
+            WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame).ok()?;
+
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let accent = if converted.GetSize(&mut w, &mut h).is_ok()
+            && w > 0
+            && h > 0
+            && w <= 2048
+            && h <= 2048
+        {
+            let stride = w * 4;
+            let mut buf = vec![0u8; (stride * h) as usize];
+            if converted
+                .CopyPixels(std::ptr::null(), stride, &mut buf)
+                .is_ok()
+            {
+                extract_dominant_accent(&buf)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let bmp = ctx.CreateBitmapFromWicBitmap(&converted, None).ok()?;
+        Some((bmp, accent))
     }
+}
+
+pub fn extract_dominant_accent(bgra_pixels: &[u8]) -> Option<RgbaColor> {
+    if bgra_pixels.len() < 4 {
+        return None;
+    }
+    let pixel_count = bgra_pixels.len() / 4;
+    let step = (pixel_count / 256).max(1);
+
+    let mut best_score = 0.0_f32;
+    let mut best_rgb = None;
+
+    for idx in (0..pixel_count).step_by(step) {
+        let off = idx * 4;
+        let b = bgra_pixels[off] as f32 / 255.0;
+        let g = bgra_pixels[off + 1] as f32 / 255.0;
+        let r = bgra_pixels[off + 2] as f32 / 255.0;
+        let a = bgra_pixels[off + 3] as f32 / 255.0;
+        if a < 0.5 {
+            continue;
+        }
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let chroma = max_c - min_c;
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if luma < 0.12 {
+            continue;
+        }
+        let sat = if max_c > 0.01 { chroma / max_c } else { 0.0 };
+        let score = sat * chroma + luma * 0.15;
+        if score > best_score {
+            best_score = score;
+            best_rgb = Some((r, g, b, luma));
+        }
+    }
+
+    let (r, g, b, luma) = best_rgb?;
+    let boost = if luma < 0.45 { (0.45 / luma).min(1.6) } else { 1.0 };
+    Some(RgbaColor {
+        r: (r * boost).clamp(0.0, 1.0),
+        g: (g * boost).clamp(0.0, 1.0),
+        b: (b * boost).clamp(0.0, 1.0),
+        a: 1.0,
+    })
 }
 
 fn create_target_bitmap(
@@ -1910,5 +2107,24 @@ fn to_d2d_color(color: RgbaColor, alpha_override: f32) -> D2D1_COLOR_F {
         g: color.g,
         b: color.b,
         a: color.a * alpha_override,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_dominant_accent;
+
+    #[test]
+    fn dominant_accent_prefers_saturated_pixel_over_dark_background() {
+        // 4 pixels in BGRA order: black, dark gray, vibrant cyan (#38BDF8), black
+        let bgra = [
+            0x05, 0x05, 0x05, 0xFF,
+            0x18, 0x18, 0x18, 0xFF,
+            0xF8, 0xBD, 0x38, 0xFF,
+            0x08, 0x08, 0x08, 0xFF,
+        ];
+        let color = extract_dominant_accent(&bgra).expect("should extract cyan");
+        assert!(color.b > color.r);
+        assert!(color.b > 0.8);
     }
 }
