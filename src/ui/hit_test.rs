@@ -38,6 +38,7 @@ pub enum ControlId {
     MediaPlayPause,
     MediaNext,
     MediaSeekBar,
+    MediaSessionSwitch,
     TimerToggle,
     TimerReset,
     TimerAddMinute,

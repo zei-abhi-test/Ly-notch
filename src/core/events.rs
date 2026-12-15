@@ -14,6 +14,7 @@ pub struct MediaTrack {
     pub title: String,
     pub artist: String,
     pub album_art: Option<Vec<u8>>,
+    pub source_app: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,7 @@ pub enum UiAction {
     MediaPlayPause,
     MediaNext,
     MediaSeekRatio(f32),
+    MediaCycleSession,
     TimerToggle,
     TimerReset,
     TimerAddMinute,
@@ -59,6 +61,7 @@ pub enum UiAction {
 pub enum PlatformCommand {
     SmtcControl(MediaControlAction),
     SmtcSeekRatio(f32),
+    SmtcCycleSession,
     SyncFocusTimer(Option<u32>),
     ScheduleAlertTimer(Option<u32>),
     PlayTimerChime,
@@ -96,6 +99,23 @@ pub enum PlatformEvent {
     ConfigFileChanged,
     MediaMetadataUpdated(Option<MediaTrack>),
     MediaPlaybackChanged(PlaybackState),
+    MediaTimeline {
+        position_ms: u64,
+        duration_ms: u64,
+    },
+    MediaTick,
+    MediaSessionsChanged {
+        count: usize,
+        active_index: usize,
+        app_name: String,
+    },
+    AudioOutputChanged {
+        device_name: String,
+        is_bluetooth: bool,
+    },
+    MicMuteChanged {
+        muted: bool,
+    },
     AudioPcmFrame {
         samples: Vec<f32>,
         sample_rate: u32,
