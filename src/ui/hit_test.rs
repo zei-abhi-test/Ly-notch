@@ -32,6 +32,7 @@ impl RectF {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlId {
+    DetachedBubble,
     CardTab(crate::core::events::CardKind),
     MediaPrev,
     MediaPlayPause,

@@ -9,6 +9,13 @@ pub struct PillRect {
     pub radius: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IslandHit {
+    Outside,
+    MainPill,
+    DetachedBubble,
+}
+
 pub fn pill_rect_from_snapshot(
     snapshot: &UiSnapshot,
     canvas_width: f32,
@@ -22,6 +29,25 @@ pub fn pill_rect_from_snapshot(
         height: snapshot.height,
         radius: snapshot.corner_radius,
     }
+}
+
+pub fn bubble_rect_from_snapshot(
+    snapshot: &UiSnapshot,
+    canvas_width: f32,
+    top_padding: f32,
+) -> Option<PillRect> {
+    if snapshot.bubble_width <= 2.0 || snapshot.bubble_opacity <= 0.02 {
+        return None;
+    }
+    let size = snapshot.bubble_width;
+    let cx = canvas_width * 0.5 + snapshot.bubble_offset_x;
+    Some(PillRect {
+        x: cx - size * 0.5,
+        y: top_padding + (snapshot.height - size) * 0.5,
+        width: size,
+        height: size,
+        radius: size * 0.5,
+    })
 }
 
 /// Signed distance from point `(px, py)` to the rounded rectangle `rect`.
@@ -52,6 +78,23 @@ pub fn rounded_rect_sdf(px: f32, py: f32, rect: PillRect) -> f32 {
 /// Returns `true` when `(px, py)` falls on or inside the rounded pill (`sdf <= 0.0`).
 pub fn hit_test_pill(px: f32, py: f32, rect: PillRect) -> bool {
     rounded_rect_sdf(px, py, rect) <= 0.0
+}
+
+pub fn hit_test_island(
+    px: f32,
+    py: f32,
+    main_pill: PillRect,
+    bubble: Option<PillRect>,
+) -> IslandHit {
+    if hit_test_pill(px, py, main_pill) {
+        return IslandHit::MainPill;
+    }
+    if let Some(b) = bubble {
+        if hit_test_pill(px, py, b) {
+            return IslandHit::DetachedBubble;
+        }
+    }
+    IslandHit::Outside
 }
 
 #[cfg(test)]
@@ -86,8 +129,6 @@ mod tests {
     #[test]
     fn corner_cutout_outside_arc_passes_clicks_through() {
         let pill = sample_pill();
-        // Top-left bounding-box corner (101, 9) lies inside the AABB
-        // but outside the r=16 rounded arc centered at (116, 24).
         assert!(!hit_test_pill(101.0, 9.0, pill));
         assert!(rounded_rect_sdf(101.0, 9.0, pill) > 2.0);
     }
@@ -95,7 +136,6 @@ mod tests {
     #[test]
     fn two_pixels_outside_curved_cap_is_outside() {
         let pill = sample_pill();
-        // Leftmost edge is x = 100.0 at vertical center y = 24.0; 2px left is x = 98.0.
         let sdf = rounded_rect_sdf(98.0, 24.0, pill);
         assert!((sdf - 2.0).abs() < 1e-4, "expected ~2.0, got {sdf}");
         assert!(!hit_test_pill(98.0, 24.0, pill));
@@ -112,5 +152,20 @@ mod tests {
         };
         assert!(hit_test_pill(50.0, 20.0, pill));
         assert!(!hit_test_pill(1.0, 1.0, pill));
+    }
+
+    #[test]
+    fn split_bubble_sdf_hits_bubble_and_passes_gap_through() {
+        let main = sample_pill();
+        let bubble = PillRect {
+            x: 258.0,
+            y: 7.0,
+            width: 34.0,
+            height: 34.0,
+            radius: 17.0,
+        };
+        assert_eq!(hit_test_island(174.0, 24.0, main, Some(bubble)), IslandHit::MainPill);
+        assert_eq!(hit_test_island(253.0, 24.0, main, Some(bubble)), IslandHit::Outside);
+        assert_eq!(hit_test_island(275.0, 24.0, main, Some(bubble)), IslandHit::DetachedBubble);
     }
 }
