@@ -34,6 +34,7 @@ pub enum CardKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum UiAction {
     SelectCard(CardKind),
+    SwapDetachedBubble,
     MediaPrev,
     MediaPlayPause,
     MediaNext,
@@ -59,6 +60,7 @@ pub enum PlatformCommand {
     SmtcControl(MediaControlAction),
     SmtcSeekRatio(f32),
     SyncFocusTimer(Option<u32>),
+    ScheduleAlertTimer(Option<u32>),
     PlayTimerChime,
     StartShelfDragOut(Vec<PathBuf>),
     AdjustVolumeSteps(i16),
@@ -108,7 +110,7 @@ pub enum PlatformEvent {
         percent: u8,
         charging: bool,
     },
-    OsdExpired,
+    AlertExpired,
     PrivacyChanged {
         camera: bool,
         mic: bool,
@@ -125,7 +127,6 @@ pub enum PlatformEvent {
     FilesDropped(Vec<PathBuf>),
     #[cfg_attr(not(feature = "notifications-winrt"), allow(dead_code))]
     NotificationReceived(NotificationPill),
-    NotificationExpired,
     TrayReloadRequested,
     TrayExitRequested,
 }
