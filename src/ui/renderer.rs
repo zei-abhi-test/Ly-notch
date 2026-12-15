@@ -22,7 +22,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_REGULAR,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -39,18 +39,16 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::core::{w, Interface, Result};
 
-use crate::core::events::{NotificationPill, PlaybackState};
+use crate::core::events::{CardKind, NotificationPill, PlaybackState, UiAction};
 use crate::core::state::{
     ActivitySnapshot, RgbaColor, ScriptPillSnapshot, ThemeConfig, UiSnapshot, CANVAS_MAX_WIDTH,
     TOP_PADDING, VISUALIZER_BARS,
 };
-use crate::core::timer::TimerStatus;
-use crate::ui::geometry::pill_rect_from_snapshot;
+use crate::core::timer::{TimerMode, TimerStatus};
+use crate::ui::geometry::{pill_rect_from_snapshot, PillRect};
+use crate::ui::hit_test::{ControlId, CursorKind, HitRegion, HitRegistry, RectF};
 use crate::ui::widgets::activity::status_color;
-use crate::ui::widgets::media::media_button_rects;
 use crate::ui::widgets::osd::present_system_osd;
-use crate::ui::widgets::shelf::{clear_button_rect, shelf_chip_rects};
-use crate::ui::widgets::timer::timer_button_rects;
 
 const CAMERA_DOT_COLOR: RgbaColor = RgbaColor::from_rgb_u8(0x22, 0xC5, 0x5E);
 const MIC_DOT_COLOR: RgbaColor = RgbaColor::from_rgb_u8(0xF9, 0x73, 0x16);
@@ -63,6 +61,7 @@ pub struct Renderer {
     _dwrite_factory: IDWriteFactory,
     title_format: IDWriteTextFormat,
     subtitle_format: IDWriteTextFormat,
+    center_format: IDWriteTextFormat,
     wic_factory: IWICImagingFactory,
     album_bitmap: Option<ID2D1Bitmap1>,
     last_art_revision: u64,
@@ -178,6 +177,21 @@ impl Renderer {
             let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             fmt
         };
+        let center_format = unsafe {
+            let fmt = dwrite_factory.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                11.0,
+                w!("en-US"),
+            )?;
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            fmt
+        };
 
         let wic_factory: IWICImagingFactory =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
@@ -212,6 +226,7 @@ impl Renderer {
             _dwrite_factory: dwrite_factory,
             title_format,
             subtitle_format,
+            center_format,
             wic_factory,
             album_bitmap: None,
             last_art_revision: 0,
@@ -242,7 +257,8 @@ impl Renderer {
             return;
         }
         self.last_art_revision = revision;
-        self.album_bitmap = bytes.and_then(|raw| decode_wic_bitmap(&self.wic_factory, &self.d2d_context, raw));
+        self.album_bitmap =
+            bytes.and_then(|raw| decode_wic_bitmap(&self.wic_factory, &self.d2d_context, raw));
     }
 
     pub fn resize_and_set_dpi(&mut self, width_px: u32, height_px: u32, dpi: f32) -> Result<()> {
@@ -287,7 +303,13 @@ impl Renderer {
         Ok(())
     }
 
-    pub fn render(&mut self, snapshot: &UiSnapshot, theme: &ThemeConfig) -> Result<()> {
+    pub fn render(
+        &mut self,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+        hits: &mut HitRegistry,
+    ) -> Result<()> {
+        hits.clear();
         let pill = pill_rect_from_snapshot(snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
 
         let rounded = D2D1_ROUNDED_RECT {
@@ -301,9 +323,16 @@ impl Renderer {
             radiusY: pill.radius,
         };
 
+        let border_color = if snapshot.timer.alert_active {
+            theme.accent
+        } else {
+            theme.surface
+        };
+        let border_width = if snapshot.timer.alert_active { 1.8 } else { 1.0 };
+
         unsafe {
             self.bg_brush.SetColor(&to_d2d_color(theme.background, 0.96));
-            self.border_brush.SetColor(&to_d2d_color(theme.surface, 1.0));
+            self.border_brush.SetColor(&to_d2d_color(border_color, 1.0));
             self.accent_brush
                 .SetColor(&to_d2d_color(theme.accent, snapshot.content_opacity.max(0.85)));
             self.text_brush
@@ -321,25 +350,43 @@ impl Renderer {
 
             self.d2d_context.FillRoundedRectangle(&rounded, &self.bg_brush);
             self.d2d_context
-                .DrawRoundedRectangle(&rounded, &self.border_brush, 1.0, None);
+                .DrawRoundedRectangle(&rounded, &self.border_brush, border_width, None);
 
-            self.draw_privacy_dots(pill.x, pill.y, pill.width, pill.height, snapshot);
+            self.draw_privacy_dots(pill.x, pill.y, pill.width, pill.height, snapshot, hits);
 
-            if !snapshot.hovered && !snapshot.shelf.drag_hovering && snapshot.osd.active && snapshot.content_opacity > 0.01 {
+            if !snapshot.hovered && !snapshot.shelf.drag_hovering && snapshot.timer.alert_active {
+                self.draw_timer_alert_banner(pill, snapshot, theme, hits);
+            } else if !snapshot.hovered
+                && !snapshot.shelf.drag_hovering
+                && snapshot.osd.active
+                && snapshot.content_opacity > 0.01
+            {
                 self.draw_system_osd(pill.x, pill.y, pill.width, pill.height, snapshot, theme);
-            } else if (snapshot.hovered || snapshot.shelf.drag_hovering) && snapshot.content_opacity > 0.01 {
-                if snapshot.shelf.drag_hovering || !snapshot.shelf.labels.is_empty() {
-                    self.draw_expanded_shelf(pill, snapshot, theme);
-                } else if let Some(ref activity) = snapshot.activity {
-                    self.draw_expanded_activity(pill, activity, snapshot.content_opacity, theme);
-                } else if snapshot.has_track || snapshot.playback != PlaybackState::Stopped {
-                    self.draw_expanded_media(pill, snapshot, theme);
-                } else {
-                    self.draw_expanded_timer(pill, snapshot, theme);
+            } else if (snapshot.hovered || snapshot.shelf.drag_hovering)
+                && snapshot.content_opacity > 0.01
+            {
+                self.draw_card_tabs(pill, snapshot, theme, hits);
+                match snapshot.active_card {
+                    CardKind::Shelf => self.draw_expanded_shelf(pill, snapshot, theme, hits),
+                    CardKind::Activity => {
+                        if let Some(ref activity) = snapshot.activity {
+                            self.draw_expanded_activity(
+                                pill,
+                                activity,
+                                snapshot.content_opacity,
+                                theme,
+                                hits,
+                            );
+                        } else {
+                            self.draw_expanded_timer(pill, snapshot, theme, hits);
+                        }
+                    }
+                    CardKind::Media => self.draw_expanded_media(pill, snapshot, theme, hits),
+                    CardKind::Timer => self.draw_expanded_timer(pill, snapshot, theme, hits),
                 }
             } else if let Some(ref notif) = snapshot.notification {
                 if snapshot.content_opacity > 0.01 {
-                    self.draw_notification_pill(pill, notif, snapshot.content_opacity, theme);
+                    self.draw_notification_pill(pill, notif, snapshot.content_opacity, theme, hits);
                 }
             } else if let Some(ref activity) = snapshot.activity {
                 if snapshot.content_opacity > 0.01 {
@@ -357,7 +404,11 @@ impl Renderer {
                 self.draw_compact_eq(pill.x, pill.y, pill.width, pill.height, snapshot);
             }
 
-            if !snapshot.hovered && !snapshot.shelf.drag_hovering && snapshot.battery.known && snapshot.battery.percent <= 20 {
+            if !snapshot.hovered
+                && !snapshot.shelf.drag_hovering
+                && snapshot.battery.known
+                && snapshot.battery.percent <= 20
+            {
                 self.draw_low_battery_ring(pill.x, pill.y, pill.height, snapshot);
             }
 
@@ -369,6 +420,124 @@ impl Renderer {
         Ok(())
     }
 
+    unsafe fn draw_button(
+        &self,
+        id: ControlId,
+        rect: RectF,
+        radius: f32,
+        label: &str,
+        active_highlight: bool,
+        opacity: f32,
+        theme: &ThemeConfig,
+        action: UiAction,
+        draggable: bool,
+        hits: &mut HitRegistry,
+    ) {
+        let is_pressed = hits.pressed == Some(id);
+        let is_hovered = hits.hovered == Some(id);
+
+        let base = if active_highlight || is_pressed {
+            theme.accent
+        } else if is_hovered {
+            RgbaColor {
+                r: (theme.surface.r + 0.14).min(1.0),
+                g: (theme.surface.g + 0.14).min(1.0),
+                b: (theme.surface.b + 0.16).min(1.0),
+                a: theme.surface.a,
+            }
+        } else {
+            theme.surface
+        };
+
+        let fill_alpha = if is_pressed {
+            opacity
+        } else if is_hovered {
+            opacity * 0.95
+        } else if active_highlight {
+            opacity * 0.85
+        } else {
+            opacity * 0.9
+        };
+
+        let text_color = if active_highlight || is_pressed {
+            theme.background
+        } else {
+            theme.text
+        };
+
+        let bg = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: rect.x,
+                top: rect.y,
+                right: rect.x + rect.width,
+                bottom: rect.y + rect.height,
+            },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        let d2d_rect = bg.rect;
+        let label_w: Vec<u16> = label.encode_utf16().collect();
+
+        unsafe {
+            self.dot_brush.SetColor(&to_d2d_color(base, fill_alpha));
+            self.d2d_context.FillRoundedRectangle(&bg, &self.dot_brush);
+            self.text_brush.SetColor(&to_d2d_color(text_color, opacity));
+            self.d2d_context.DrawText(
+                &label_w,
+                &self.center_format,
+                &d2d_rect,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        hits.push(HitRegion {
+            id,
+            rect,
+            cursor: CursorKind::Pointer,
+            action,
+            draggable,
+            slider: false,
+        });
+    }
+
+    unsafe fn draw_card_tabs(
+        &self,
+        pill: PillRect,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+        hits: &mut HitRegistry,
+    ) {
+        let mut x = pill.x + 14.0;
+        let y = pill.y + 10.0;
+        for &card in &snapshot.available_cards {
+            let (label, w) = match card {
+                CardKind::Media => ("Media", 50.0),
+                CardKind::Timer => ("Timer", 50.0),
+                CardKind::Activity => ("Live", 42.0),
+                CardKind::Shelf => ("Shelf", 48.0),
+            };
+            let rect = RectF::new(x, y, w, 18.0);
+            let active = snapshot.active_card == card;
+            unsafe {
+                self.draw_button(
+                    ControlId::CardTab(card),
+                    rect,
+                    9.0,
+                    label,
+                    active,
+                    snapshot.content_opacity,
+                    theme,
+                    UiAction::SelectCard(card),
+                    false,
+                    hits,
+                );
+            }
+            x += w + 6.0;
+        }
+    }
+
     unsafe fn draw_privacy_dots(
         &self,
         px: f32,
@@ -376,10 +545,12 @@ impl Renderer {
         pw: f32,
         ph: f32,
         snapshot: &UiSnapshot,
+        hits: &mut HitRegistry,
     ) {
         let mut right = px + pw - 12.0;
-        let cy = py + if snapshot.hovered { 16.0 } else { ph * 0.5 };
+        let cy = py + if snapshot.hovered { 18.0 } else { ph * 0.5 };
         if snapshot.privacy.mic_active {
+            let dot_rect = RectF::new(right - 8.0, cy - 5.0, 10.0, 10.0);
             unsafe {
                 self.dot_brush.SetColor(&to_d2d_color(MIC_DOT_COLOR, 1.0));
                 let dot = D2D1_ROUNDED_RECT {
@@ -394,7 +565,17 @@ impl Renderer {
                 };
                 self.d2d_context.FillRoundedRectangle(&dot, &self.dot_brush);
             }
-            right -= 10.0;
+            if snapshot.hovered {
+                hits.push(HitRegion {
+                    id: ControlId::MicPrivacyDot,
+                    rect: dot_rect,
+                    cursor: CursorKind::Pointer,
+                    action: UiAction::MicMuteToggle,
+                    draggable: false,
+                    slider: false,
+                });
+            }
+            right -= 12.0;
         }
         if snapshot.privacy.camera_active {
             unsafe {
@@ -433,6 +614,58 @@ impl Renderer {
             unsafe {
                 self.d2d_context.FillRoundedRectangle(&bar, &self.accent_brush);
             }
+        }
+    }
+
+    unsafe fn draw_timer_alert_banner(
+        &self,
+        pill: PillRect,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+        hits: &mut HitRegistry,
+    ) {
+        let label_w: Vec<u16> = "Timer Done! 00:00".encode_utf16().collect();
+        let text_r = D2D_RECT_F {
+            left: pill.x + 14.0,
+            top: pill.y,
+            right: pill.x + pill.width - 118.0,
+            bottom: pill.y + pill.height,
+        };
+        unsafe {
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+            self.d2d_context.DrawText(
+                &label_w,
+                &self.title_format,
+                &text_r,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.draw_button(
+                ControlId::TimerAddMinute,
+                RectF::new(pill.x + pill.width - 114.0, pill.y + 10.0, 44.0, 24.0),
+                7.0,
+                "+1m",
+                false,
+                snapshot.content_opacity,
+                theme,
+                UiAction::TimerAddMinute,
+                false,
+                hits,
+            );
+            self.draw_button(
+                ControlId::TimerDismissAlert,
+                RectF::new(pill.x + pill.width - 64.0, pill.y + 10.0, 52.0, 24.0),
+                7.0,
+                "Dismiss",
+                true,
+                snapshot.content_opacity,
+                theme,
+                UiAction::TimerDismissAlert,
+                false,
+                hits,
+            );
         }
     }
 
@@ -536,15 +769,17 @@ impl Renderer {
 
     unsafe fn draw_expanded_media(
         &self,
-        pill: crate::ui::geometry::PillRect,
+        pill: PillRect,
         snapshot: &UiSnapshot,
         theme: &ThemeConfig,
+        hits: &mut HitRegistry,
     ) {
+        let content_top = pill.y + 34.0;
         let art_rect = D2D_RECT_F {
             left: pill.x + 14.0,
-            top: pill.y + 14.0,
+            top: content_top,
             right: pill.x + 68.0,
-            bottom: pill.y + 68.0,
+            bottom: content_top + 54.0,
         };
         if let Some(ref bmp) = self.album_bitmap {
             unsafe {
@@ -585,15 +820,15 @@ impl Renderer {
 
         let title_rect = D2D_RECT_F {
             left: pill.x + 78.0,
-            top: pill.y + 14.0,
+            top: content_top,
             right: pill.x + pill.width - 28.0,
-            bottom: pill.y + 34.0,
+            bottom: content_top + 20.0,
         };
         let artist_rect = D2D_RECT_F {
             left: pill.x + 78.0,
-            top: pill.y + 34.0,
+            top: content_top + 19.0,
             right: pill.x + pill.width - 28.0,
-            bottom: pill.y + 52.0,
+            bottom: content_top + 37.0,
         };
 
         unsafe {
@@ -620,9 +855,9 @@ impl Renderer {
         }
 
         let vis_x = pill.x + 78.0;
-        let vis_bottom = pill.y + pill.height - 14.0;
+        let vis_bottom = pill.y + pill.height - 24.0;
         for (i, &val) in snapshot.bars.iter().take(VISUALIZER_BARS).enumerate() {
-            let bar_h = 3.0 + val.clamp(0.0, 1.0) * 20.0;
+            let bar_h = 3.0 + val.clamp(0.0, 1.0) * 16.0;
             let bx = vis_x + (i as f32) * 9.5;
             let bar = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
@@ -640,50 +875,87 @@ impl Renderer {
             }
         }
 
-        let btns = media_button_rects(pill);
-        let labels = [
-            (btns.prev, "<<"),
+        let seek_rect = RectF::new(pill.x + 14.0, pill.y + pill.height - 16.0, pill.width - 28.0, 10.0);
+        let track_y = seek_rect.y + 3.0;
+        let seek_track = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: seek_rect.x,
+                top: track_y,
+                right: seek_rect.x + seek_rect.width,
+                bottom: track_y + 4.0,
+            },
+            radiusX: 2.0,
+            radiusY: 2.0,
+        };
+        let seek_fill = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: seek_rect.x,
+                top: track_y,
+                right: seek_rect.x + seek_rect.width * snapshot.media_position_ratio.clamp(0.0, 1.0),
+                bottom: track_y + 4.0,
+            },
+            radiusX: 2.0,
+            radiusY: 2.0,
+        };
+        unsafe {
+            self.d2d_context
+                .FillRoundedRectangle(&seek_track, &self.surface_brush);
+            self.d2d_context
+                .FillRoundedRectangle(&seek_fill, &self.accent_brush);
+        }
+        hits.push(HitRegion {
+            id: ControlId::MediaSeekBar,
+            rect: seek_rect,
+            cursor: CursorKind::Pointer,
+            action: UiAction::MediaSeekRatio(snapshot.media_position_ratio),
+            draggable: false,
+            slider: true,
+        });
+
+        let btn_y = pill.y + pill.height - 46.0;
+        let right_edge = pill.x + pill.width - 14.0;
+        let play_glyph = if snapshot.playback == PlaybackState::Playing {
+            "||"
+        } else {
+            ">"
+        };
+        let controls = [
             (
-                btns.play_pause,
-                if snapshot.playback == PlaybackState::Playing {
-                    "||"
-                } else {
-                    ">"
-                },
+                ControlId::MediaPrev,
+                RectF::new(right_edge - 92.0, btn_y, 26.0, 24.0),
+                "<<",
+                UiAction::MediaPrev,
+                false,
             ),
-            (btns.next, ">>"),
+            (
+                ControlId::MediaPlayPause,
+                RectF::new(right_edge - 62.0, btn_y, 28.0, 24.0),
+                play_glyph,
+                UiAction::MediaPlayPause,
+                snapshot.playback == PlaybackState::Playing,
+            ),
+            (
+                ControlId::MediaNext,
+                RectF::new(right_edge - 30.0, btn_y, 26.0, 24.0),
+                ">>",
+                UiAction::MediaNext,
+                false,
+            ),
         ];
 
-        for (r, glyph) in labels {
-            let btn_bg = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: r.0,
-                    top: r.1,
-                    right: r.0 + r.2,
-                    bottom: r.1 + r.3,
-                },
-                radiusX: 6.0,
-                radiusY: 6.0,
-            };
-            let glyph_w: Vec<u16> = glyph.encode_utf16().collect();
-            let text_r = D2D_RECT_F {
-                left: r.0 + 4.0,
-                top: r.1,
-                right: r.0 + r.2,
-                bottom: r.1 + r.3,
-            };
+        for (id, rect, glyph, action, active) in controls {
             unsafe {
-                self.d2d_context
-                    .FillRoundedRectangle(&btn_bg, &self.surface_brush);
-                self.text_brush
-                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
-                self.d2d_context.DrawText(
-                    &glyph_w,
-                    &self.subtitle_format,
-                    &text_r,
-                    &self.text_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
+                self.draw_button(
+                    id,
+                    rect,
+                    7.0,
+                    glyph,
+                    active,
+                    snapshot.content_opacity,
+                    theme,
+                    action,
+                    false,
+                    hits,
                 );
             }
         }
@@ -691,7 +963,7 @@ impl Renderer {
 
     unsafe fn draw_compact_activity(
         &self,
-        pill: crate::ui::geometry::PillRect,
+        pill: PillRect,
         act: &ActivitySnapshot,
         opacity: f32,
         theme: &ThemeConfig,
@@ -768,18 +1040,20 @@ impl Renderer {
 
     unsafe fn draw_expanded_activity(
         &self,
-        pill: crate::ui::geometry::PillRect,
+        pill: PillRect,
         act: &ActivitySnapshot,
         opacity: f32,
         theme: &ThemeConfig,
+        hits: &mut HitRegistry,
     ) {
         let accent = status_color(act.status, act.accent, theme);
+        let content_top = pill.y + 34.0;
         let badge = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: pill.x + 16.0,
-                top: pill.y + 18.0,
+                top: content_top + 4.0,
                 right: pill.x + 28.0,
-                bottom: pill.y + 30.0,
+                bottom: content_top + 16.0,
             },
             radiusX: 6.0,
             radiusY: 6.0,
@@ -799,15 +1073,15 @@ impl Renderer {
 
         let header_r = D2D_RECT_F {
             left: pill.x + 36.0,
-            top: pill.y + 14.0,
-            right: pill.x + pill.width - 28.0,
-            bottom: pill.y + 36.0,
+            top: content_top,
+            right: pill.x + pill.width - 76.0,
+            bottom: content_top + 22.0,
         };
         let sub_r = D2D_RECT_F {
             left: pill.x + 36.0,
-            top: pill.y + 38.0,
+            top: content_top + 22.0,
             right: pill.x + pill.width - 20.0,
-            bottom: pill.y + 58.0,
+            bottom: content_top + 42.0,
         };
 
         unsafe {
@@ -831,6 +1105,18 @@ impl Renderer {
                 &self.text_brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.draw_button(
+                ControlId::ActivityDismiss,
+                RectF::new(pill.x + pill.width - 68.0, content_top, 52.0, 22.0),
+                6.0,
+                "Dismiss",
+                false,
+                opacity,
+                theme,
+                UiAction::ActivityDismiss,
+                false,
+                hits,
             );
         }
 
@@ -868,7 +1154,7 @@ impl Renderer {
 
     unsafe fn draw_script_pill(
         &self,
-        pill: crate::ui::geometry::PillRect,
+        pill: PillRect,
         script: &ScriptPillSnapshot,
         opacity: f32,
         theme: &ThemeConfig,
@@ -917,294 +1203,380 @@ impl Renderer {
         }
     }
 
-        unsafe fn draw_compact_timer(
-            &self,
-            pill: crate::ui::geometry::PillRect,
-            snapshot: &UiSnapshot,
-            theme: &ThemeConfig,
-        ) {
-            let cy = pill.y + pill.height * 0.5;
-            let dot = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: pill.x + 12.0,
-                    top: cy - 3.5,
-                    right: pill.x + 19.0,
-                    bottom: cy + 3.5,
-                },
-                radiusX: 3.5,
-                radiusY: 3.5,
-            };
-            let label = format!("FOCUS {}", snapshot.timer.formatted);
-            let label_w: Vec<u16> = label.encode_utf16().collect();
-            let text_r = D2D_RECT_F {
-                left: pill.x + 25.0,
-                top: pill.y,
-                right: pill.x + pill.width - 14.0,
-                bottom: pill.y + pill.height,
-            };
-            unsafe {
-                self.d2d_context
-                    .FillRoundedRectangle(&dot, &self.accent_brush);
-                self.text_brush
-                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
-                self.d2d_context.DrawText(
-                    &label_w,
-                    &self.subtitle_format,
-                    &text_r,
-                    &self.text_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
+    unsafe fn draw_compact_timer(
+        &self,
+        pill: PillRect,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+    ) {
+        let cy = pill.y + pill.height * 0.5;
+        let dot = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: pill.x + 12.0,
+                top: cy - 3.5,
+                right: pill.x + 19.0,
+                bottom: cy + 3.5,
+            },
+            radiusX: 3.5,
+            radiusY: 3.5,
+        };
+        let prefix = match snapshot.timer.mode {
+            TimerMode::Countdown => "TIMER",
+            TimerMode::Stopwatch => "WATCH",
+        };
+        let label = format!("{prefix} {}", snapshot.timer.formatted);
+        let label_w: Vec<u16> = label.encode_utf16().collect();
+        let text_r = D2D_RECT_F {
+            left: pill.x + 25.0,
+            top: pill.y,
+            right: pill.x + pill.width - 14.0,
+            bottom: pill.y + pill.height,
+        };
+        unsafe {
+            self.d2d_context
+                .FillRoundedRectangle(&dot, &self.accent_brush);
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+            self.d2d_context.DrawText(
+                &label_w,
+                &self.subtitle_format,
+                &text_r,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    unsafe fn draw_expanded_timer(
+        &self,
+        pill: PillRect,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+        hits: &mut HitRegistry,
+    ) {
+        let mode_title = match snapshot.timer.mode {
+            TimerMode::Countdown => "Focus Timer",
+            TimerMode::Stopwatch => "Stopwatch",
+        };
+        let title = if snapshot.timer.alert_active {
+            "Time's Up! 00:00".to_string()
+        } else {
+            format!("{mode_title} — {}", snapshot.timer.formatted)
+        };
+        let title_w: Vec<u16> = title.encode_utf16().collect();
+        let title_r = D2D_RECT_F {
+            left: pill.x + 16.0,
+            top: pill.y + 34.0,
+            right: pill.x + pill.width - 90.0,
+            bottom: pill.y + 56.0,
+        };
+
+        let sub_text = if snapshot.battery.known {
+            format!(
+                "Battery {}%{}",
+                snapshot.battery.percent,
+                if snapshot.battery.charging { " (CHG)" } else { "" }
+            )
+        } else {
+            "1m / 5m / 15m / 25m presets".to_string()
+        };
+        let sub_w: Vec<u16> = sub_text.encode_utf16().collect();
+        let sub_r = D2D_RECT_F {
+            left: pill.x + 16.0,
+            top: pill.y + 56.0,
+            right: pill.x + pill.width - 16.0,
+            bottom: pill.y + 74.0,
+        };
+
+        unsafe {
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+            self.d2d_context.DrawText(
+                &title_w,
+                &self.title_format,
+                &title_r,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity * 0.65));
+            self.d2d_context.DrawText(
+                &sub_w,
+                &self.subtitle_format,
+                &sub_r,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
         }
 
-        unsafe fn draw_expanded_timer(
-            &self,
-            pill: crate::ui::geometry::PillRect,
-            snapshot: &UiSnapshot,
-            theme: &ThemeConfig,
-        ) {
-            let title = format!("Focus Timer — {}", snapshot.timer.formatted);
-            let title_w: Vec<u16> = title.encode_utf16().collect();
-            let title_r = D2D_RECT_F {
-                left: pill.x + 18.0,
-                top: pill.y + 14.0,
-                right: pill.x + pill.width - 28.0,
-                bottom: pill.y + 38.0,
-            };
-            let bat_text = if snapshot.battery.known {
-                format!(
-                    "Battery {}%{}",
-                    snapshot.battery.percent,
-                    if snapshot.battery.charging { " (CHG)" } else { "" }
-                )
-            } else {
-                "Drop files here anytime".to_string()
-            };
-            let bat_w: Vec<u16> = bat_text.encode_utf16().collect();
-            let sub_r = D2D_RECT_F {
-                left: pill.x + 18.0,
-                top: pill.y + 38.0,
-                right: pill.x + pill.width - 18.0,
-                bottom: pill.y + 56.0,
-            };
-            unsafe {
-                self.text_brush
-                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
-                self.d2d_context.DrawText(
-                    &title_w,
-                    &self.title_format,
-                    &title_r,
-                    &self.text_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-                self.text_brush
-                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity * 0.65));
-                self.d2d_context.DrawText(
-                    &bat_w,
-                    &self.subtitle_format,
-                    &sub_r,
-                    &self.text_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-            }
-
-            let r = timer_button_rects(pill);
-            let toggle_label = if snapshot.timer.status == TimerStatus::Running {
-                "Pause"
-            } else {
-                "Start"
-            };
-            let btns = [
-                (r.toggle, toggle_label),
-                (r.reset, "Reset"),
-                (r.preset25, "25m"),
-                (r.preset5, "5m"),
-            ];
-            for (rect, text) in btns {
-                let bg = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: rect.0,
-                        top: rect.1,
-                        right: rect.0 + rect.2,
-                        bottom: rect.1 + rect.3,
-                    },
-                    radiusX: 6.0,
-                    radiusY: 6.0,
-                };
-                let w: Vec<u16> = text.encode_utf16().collect();
-                let tr = D2D_RECT_F {
-                    left: rect.0 + 8.0,
-                    top: rect.1,
-                    right: rect.0 + rect.2,
-                    bottom: rect.1 + rect.3,
-                };
-                unsafe {
-                    self.d2d_context
-                        .FillRoundedRectangle(&bg, &self.surface_brush);
-                    self.text_brush
-                        .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
-                    self.d2d_context.DrawText(
-                        &w,
-                        &self.subtitle_format,
-                        &tr,
-                        &self.text_brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
-            }
+        let mode_btn_label = match snapshot.timer.mode {
+            TimerMode::Countdown => "Stopwatch",
+            TimerMode::Stopwatch => "Countdown",
+        };
+        unsafe {
+            self.draw_button(
+                ControlId::TimerModeToggle,
+                RectF::new(pill.x + pill.width - 86.0, pill.y + 34.0, 72.0, 20.0),
+                6.0,
+                mode_btn_label,
+                false,
+                snapshot.content_opacity,
+                theme,
+                UiAction::TimerToggleMode,
+                false,
+                hits,
+            );
         }
 
-        unsafe fn draw_expanded_shelf(
-            &self,
-            pill: crate::ui::geometry::PillRect,
-            snapshot: &UiSnapshot,
-            theme: &ThemeConfig,
-        ) {
-            let header = if snapshot.shelf.drag_hovering {
-                "Drop files onto LY-NOTCH shelf".to_string()
-            } else {
-                format!("File Shelf ({}) — drag chips out", snapshot.shelf.labels.len())
-            };
-            let header_w: Vec<u16> = header.encode_utf16().collect();
-            let header_r = D2D_RECT_F {
-                left: pill.x + 16.0,
-                top: pill.y + 14.0,
-                right: pill.x + pill.width - 76.0,
-                bottom: pill.y + 36.0,
-            };
+        let row_y = pill.y + pill.height - 32.0;
+        if snapshot.timer.alert_active {
             unsafe {
-                self.text_brush
-                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
-                self.d2d_context.DrawText(
-                    &header_w,
-                    &self.title_format,
-                    &header_r,
-                    &self.text_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
+                self.draw_button(
+                    ControlId::TimerAddMinute,
+                    RectF::new(pill.x + 16.0, row_y, 76.0, 22.0),
+                    7.0,
+                    "+1 min",
+                    false,
+                    snapshot.content_opacity,
+                    theme,
+                    UiAction::TimerAddMinute,
+                    false,
+                    hits,
+                );
+                self.draw_button(
+                    ControlId::TimerDismissAlert,
+                    RectF::new(pill.x + 100.0, row_y, 82.0, 22.0),
+                    7.0,
+                    "Dismiss",
+                    true,
+                    snapshot.content_opacity,
+                    theme,
+                    UiAction::TimerDismissAlert,
+                    false,
+                    hits,
                 );
             }
-
-            if !snapshot.shelf.labels.is_empty() {
-                let clr = clear_button_rect(pill);
-                let clr_bg = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: clr.0,
-                        top: clr.1,
-                        right: clr.0 + clr.2,
-                        bottom: clr.1 + clr.3,
-                    },
-                    radiusX: 6.0,
-                    radiusY: 6.0,
-                };
-                let clr_w: Vec<u16> = "Clear".encode_utf16().collect();
-                let clr_r = D2D_RECT_F {
-                    left: clr.0 + 10.0,
-                    top: clr.1,
-                    right: clr.0 + clr.2,
-                    bottom: clr.1 + clr.3,
-                };
-                unsafe {
-                    self.d2d_context
-                        .FillRoundedRectangle(&clr_bg, &self.surface_brush);
-                    self.d2d_context.DrawText(
-                        &clr_w,
-                        &self.subtitle_format,
-                        &clr_r,
-                        &self.text_brush,
-                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
-
-                for (label, rect) in snapshot
-                    .shelf
-                    .labels
-                    .iter()
-                    .zip(shelf_chip_rects(pill, snapshot.shelf.labels.len()))
-                {
-                    let chip_bg = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: rect.0,
-                            top: rect.1,
-                            right: rect.0 + rect.2,
-                            bottom: rect.1 + rect.3,
-                        },
-                        radiusX: 8.0,
-                        radiusY: 8.0,
-                    };
-                    let lw: Vec<u16> = label.encode_utf16().collect();
-                    let lr = D2D_RECT_F {
-                        left: rect.0 + 8.0,
-                        top: rect.1,
-                        right: rect.0 + rect.2 - 8.0,
-                        bottom: rect.1 + rect.3,
-                    };
-                    unsafe {
-                        self.d2d_context
-                            .FillRoundedRectangle(&chip_bg, &self.surface_brush);
-                        self.d2d_context.DrawText(
-                            &lw,
-                            &self.subtitle_format,
-                            &lr,
-                            &self.text_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                            DWRITE_MEASURING_MODE_NATURAL,
-                        );
-                    }
-                }
-            }
+            return;
         }
 
-        unsafe fn draw_notification_pill(
-            &self,
-            pill: crate::ui::geometry::PillRect,
-            notif: &NotificationPill,
-            opacity: f32,
-            theme: &ThemeConfig,
-        ) {
-            let header = format!("{} — {}", notif.app, notif.title);
-            let hw: Vec<u16> = header.encode_utf16().collect();
-            let bw: Vec<u16> = notif.body.encode_utf16().collect();
-            let hr = D2D_RECT_F {
-                left: pill.x + 16.0,
-                top: pill.y + 8.0,
-                right: pill.x + pill.width - 16.0,
-                bottom: pill.y + 26.0,
-            };
-            let br = D2D_RECT_F {
-                left: pill.x + 16.0,
-                top: pill.y + 26.0,
-                right: pill.x + pill.width - 16.0,
-                bottom: pill.y + 46.0,
-            };
+        let toggle_label = match snapshot.timer.status {
+            TimerStatus::Running => "Pause",
+            TimerStatus::Paused => "Resume",
+            _ => "Start",
+        };
+        let is_running = snapshot.timer.status == TimerStatus::Running;
+        let buttons = [
+            (
+                ControlId::TimerToggle,
+                RectF::new(pill.x + 14.0, row_y, 58.0, 22.0),
+                toggle_label,
+                is_running,
+                UiAction::TimerToggle,
+            ),
+            (
+                ControlId::TimerReset,
+                RectF::new(pill.x + 76.0, row_y, 46.0, 22.0),
+                "Reset",
+                false,
+                UiAction::TimerReset,
+            ),
+            (
+                ControlId::TimerAddMinute,
+                RectF::new(pill.x + 126.0, row_y, 38.0, 22.0),
+                "+1m",
+                false,
+                UiAction::TimerAddMinute,
+            ),
+            (
+                ControlId::TimerPreset(1),
+                RectF::new(pill.x + 172.0, row_y, 32.0, 22.0),
+                "1m",
+                false,
+                UiAction::TimerSetPreset(1),
+            ),
+            (
+                ControlId::TimerPreset(5),
+                RectF::new(pill.x + 208.0, row_y, 32.0, 22.0),
+                "5m",
+                false,
+                UiAction::TimerSetPreset(5),
+            ),
+            (
+                ControlId::TimerPreset(15),
+                RectF::new(pill.x + 244.0, row_y, 36.0, 22.0),
+                "15m",
+                false,
+                UiAction::TimerSetPreset(15),
+            ),
+            (
+                ControlId::TimerPreset(25),
+                RectF::new(pill.x + 284.0, row_y, 36.0, 22.0),
+                "25m",
+                false,
+                UiAction::TimerSetPreset(25),
+            ),
+        ];
+
+        for (id, rect, label, active, action) in buttons {
             unsafe {
-                self.text_brush.SetColor(&to_d2d_color(theme.text, opacity));
-                self.d2d_context.DrawText(
-                    &hw,
-                    &self.title_format,
-                    &hr,
-                    &self.text_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-                self.text_brush
-                    .SetColor(&to_d2d_color(theme.text, opacity * 0.72));
-                self.d2d_context.DrawText(
-                    &bw,
-                    &self.subtitle_format,
-                    &br,
-                    &self.text_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
+                self.draw_button(
+                    id,
+                    rect,
+                    6.0,
+                    label,
+                    active,
+                    snapshot.content_opacity,
+                    theme,
+                    action,
+                    false,
+                    hits,
                 );
             }
         }
     }
+
+    unsafe fn draw_expanded_shelf(
+        &self,
+        pill: PillRect,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+        hits: &mut HitRegistry,
+    ) {
+        let header = if snapshot.shelf.drag_hovering {
+            "Drop files onto LY-NOTCH shelf".to_string()
+        } else {
+            format!("File Shelf ({}) — drag chips out", snapshot.shelf.labels.len())
+        };
+        let header_w: Vec<u16> = header.encode_utf16().collect();
+        let header_r = D2D_RECT_F {
+            left: pill.x + 16.0,
+            top: pill.y + 34.0,
+            right: pill.x + pill.width - 76.0,
+            bottom: pill.y + 56.0,
+        };
+        unsafe {
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+            self.d2d_context.DrawText(
+                &header_w,
+                &self.title_format,
+                &header_r,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        if !snapshot.shelf.labels.is_empty() {
+            unsafe {
+                self.draw_button(
+                    ControlId::ShelfClear,
+                    RectF::new(pill.x + pill.width - 68.0, pill.y + 34.0, 52.0, 22.0),
+                    6.0,
+                    "Clear",
+                    false,
+                    snapshot.content_opacity,
+                    theme,
+                    UiAction::ShelfClear,
+                    false,
+                    hits,
+                );
+            }
+
+            let y = pill.y + pill.height - 36.0;
+            for (idx, label) in snapshot.shelf.labels.iter().take(3).enumerate() {
+                let rect = RectF::new(pill.x + 16.0 + (idx as f32) * 112.0, y, 104.0, 24.0);
+                unsafe {
+                    self.draw_button(
+                        ControlId::ShelfChip(idx),
+                        rect,
+                        7.0,
+                        label,
+                        false,
+                        snapshot.content_opacity,
+                        theme,
+                        UiAction::ShelfRemove(idx),
+                        true,
+                        hits,
+                    );
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_notification_pill(
+        &self,
+        pill: PillRect,
+        notif: &NotificationPill,
+        opacity: f32,
+        theme: &ThemeConfig,
+        hits: &mut HitRegistry,
+    ) {
+        let header = format!("{} — {}", notif.app, notif.title);
+        let hw: Vec<u16> = header.encode_utf16().collect();
+        let bw: Vec<u16> = notif.body.encode_utf16().collect();
+        let hr = D2D_RECT_F {
+            left: pill.x + 16.0,
+            top: pill.y + 8.0,
+            right: pill.x + pill.width - 42.0,
+            bottom: pill.y + 26.0,
+        };
+        let br = D2D_RECT_F {
+            left: pill.x + 16.0,
+            top: pill.y + 26.0,
+            right: pill.x + pill.width - 42.0,
+            bottom: pill.y + 46.0,
+        };
+        unsafe {
+            self.text_brush.SetColor(&to_d2d_color(theme.text, opacity));
+            self.d2d_context.DrawText(
+                &hw,
+                &self.title_format,
+                &hr,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, opacity * 0.72));
+            self.d2d_context.DrawText(
+                &bw,
+                &self.subtitle_format,
+                &br,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        hits.push(HitRegion {
+            id: ControlId::NotificationBody,
+            rect: RectF::new(pill.x + 8.0, pill.y + 4.0, pill.width - 48.0, pill.height - 8.0),
+            cursor: CursorKind::Pointer,
+            action: UiAction::NotificationActivate,
+            draggable: false,
+            slider: false,
+        });
+
+        unsafe {
+            self.draw_button(
+                ControlId::NotificationDismiss,
+                RectF::new(pill.x + pill.width - 32.0, pill.y + 15.0, 22.0, 22.0),
+                6.0,
+                "X",
+                false,
+                opacity,
+                theme,
+                UiAction::NotificationDismiss,
+                false,
+                hits,
+            );
+        }
+    }
+}
 
 impl Drop for Renderer {
     fn drop(&mut self) {

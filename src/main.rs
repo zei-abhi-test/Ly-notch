@@ -13,7 +13,7 @@ use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::core::Result;
 
 use crate::core::config::{diff_modules, ModuleKind, NotchConfig};
-use crate::core::events::{PlatformEvent, PlaybackState};
+use crate::core::events::{PlatformCommand, PlatformEvent, PlaybackState, UiAction};
 use crate::core::state::{
     NotchCore, StateEffects, UiSnapshot, CANVAS_MAX_HEIGHT, CANVAS_MAX_WIDTH, TOP_PADDING,
 };
@@ -36,11 +36,10 @@ use crate::platform::system_osd::SystemOsdMonitor;
 use crate::platform::volume_osd::VolumeOsdMonitor;
 use crate::platform::window::{run_event_loop, NotchAppHandler, NotchWindow};
 use crate::ui::geometry::{hit_test_pill, pill_rect_from_snapshot};
+use crate::ui::hit_test::{CursorKind, HitRegistry};
 use crate::ui::renderer::Renderer;
 use crate::ui::spring::{NotchSprings, SpringParams};
-use crate::ui::widgets::media::{hit_test_media_controls, AudioVisualizer};
-use crate::ui::widgets::shelf::{hit_test_shelf, in_shelf_drag_area, ShelfAction};
-use crate::ui::widgets::timer::{hit_test_timer_controls, TimerAction};
+use crate::ui::widgets::media::AudioVisualizer;
 
 const OSD_TIMEOUT_MS: u32 = 2200;
 const NOTIFICATION_TIMEOUT_MS: u32 = 4500;
@@ -145,6 +144,7 @@ struct AppState<'a> {
     springs: NotchSprings,
     spring_params: SpringParams,
     visualizer: AudioVisualizer,
+    hits: HitRegistry,
     renderer: Renderer,
     window: &'a NotchWindow,
     fullscreen_watcher: &'a FullscreenWatcher,
@@ -160,18 +160,15 @@ impl<'a> AppState<'a> {
         self.start_instant.elapsed().as_millis() as u64
     }
 
+    fn to_logical(&self, x: f32, y: f32) -> (f32, f32) {
+        let scale = self.core.dpi_scale.max(0.5);
+        (x / scale, y / scale)
+    }
+
     fn reschedule_activity_timer(&self) {
         match self.core.activities.next_expiry_ms(self.now_ms()) {
             Some(ms) => self.window.start_activity_timer(ms.min(u32::MAX as u64) as u32),
             None => self.window.stop_activity_timer(),
-        }
-    }
-
-    fn sync_focus_timer_tick(&self) {
-        if self.core.timer.is_running() {
-            self.window.start_focus_timer();
-        } else {
-            self.window.stop_focus_timer();
         }
     }
 
@@ -188,11 +185,14 @@ impl<'a> AppState<'a> {
             content_opacity: base.content_opacity,
             offset_x: base.offset_x,
             hovered: base.hovered,
+            active_card: self.core.resolved_card(),
+            available_cards: self.core.available_cards(),
             title,
             artist,
             playback: self.core.media.playback,
             has_track,
             art_revision: self.core.media.art_revision,
+            media_position_ratio: self.core.media.position_ratio,
             bars: self.visualizer.bars,
             osd: self.core.osd,
             battery: self.core.battery,
@@ -208,8 +208,56 @@ impl<'a> AppState<'a> {
     fn render_if_visible(&mut self) {
         if self.core.is_visible() {
             let snapshot = self.make_snapshot();
-            let _ = self.renderer.render(&snapshot, &self.core.theme);
+            let _ = self
+                .renderer
+                .render(&snapshot, &self.core.theme, &mut self.hits);
         }
+    }
+
+    fn execute_commands(&mut self, commands: Vec<PlatformCommand>) {
+        let mut needs_render = false;
+        for cmd in commands {
+            match cmd {
+                PlatformCommand::SmtcControl(action) => {
+                    if let Some(ref smtc) = self.modules.smtc {
+                        smtc.send_control(action);
+                    }
+                }
+                PlatformCommand::SmtcSeekRatio(_) => {
+                    // Phase C wires TryChangePlaybackPositionAsync on SMTC timeline.
+                }
+                PlatformCommand::SyncFocusTimer(interval) => {
+                    self.window.sync_focus_timer(interval);
+                    self.springs.set_targets(self.core.target());
+                }
+                PlatformCommand::PlayTimerChime => {
+                    self.window.play_chime();
+                    self.springs.set_targets(self.core.target());
+                }
+                PlatformCommand::StartShelfDragOut(paths) => {
+                    let _ = start_drag_out(&paths);
+                }
+                PlatformCommand::AdjustVolumeSteps(_) | PlatformCommand::ToggleMicMute => {
+                    // Phase C wires CoreAudio render volume stepping & capture mute toggle.
+                }
+                PlatformCommand::DismissNotification | PlatformCommand::ActivateNotification => {
+                    self.window.stop_notification_timer();
+                    self.springs.set_targets(self.core.target());
+                }
+                PlatformCommand::RenderNow => {
+                    needs_render = true;
+                }
+            }
+        }
+        if needs_render {
+            self.springs.set_targets(self.core.target());
+            self.render_if_visible();
+        }
+    }
+
+    fn dispatch_action(&mut self, action: UiAction) {
+        let cmds = self.core.handle_action(action, Instant::now());
+        self.execute_commands(cmds);
     }
 
     fn apply_state_effects(&mut self, effects: StateEffects) {
@@ -217,6 +265,7 @@ impl<'a> AppState<'a> {
             self.window.set_visible(effects.visible);
             if !effects.visible {
                 self.window.set_click_through(true);
+                self.hits.cancel_interaction();
             }
         }
 
@@ -282,7 +331,7 @@ impl<'a> AppState<'a> {
                     self.window.stop_activity_timer();
                 }
                 ModuleKind::Timer => {
-                    self.window.stop_focus_timer();
+                    self.window.sync_focus_timer(None);
                 }
                 ModuleKind::FileShelf => {
                     self.modules.drop_shelf = None;
@@ -366,82 +415,76 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 if !self.core.is_visible() {
                     return;
                 }
-                let logical_x = x / self.core.dpi_scale.max(0.5);
-                let logical_y = y / self.core.dpi_scale.max(0.5);
+                if self.hits.captured.is_some() {
+                    return;
+                }
+                let (lx, ly) = self.to_logical(x, y);
                 let snapshot = self.make_snapshot();
                 let pill = pill_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
-                let inside = hit_test_pill(logical_x, logical_y, pill);
+                let inside = hit_test_pill(lx, ly, pill);
 
                 self.window.set_click_through(!inside);
+                if !inside {
+                    self.hits.cancel_interaction();
+                }
                 let effects = self.core.apply_hover(inside);
                 self.apply_state_effects(effects);
             }
-            PlatformEvent::PointerDown { .. } => {}
-            PlatformEvent::DragOutRequested { x, y } => {
-                if !self.core.hovered || self.core.shelf.is_empty() {
+            PlatformEvent::PointerMove { x, y } => {
+                if !self.core.is_visible() {
                     return;
                 }
-                let logical_x = x / self.core.dpi_scale.max(0.5);
-                let logical_y = y / self.core.dpi_scale.max(0.5);
-                let snapshot = self.make_snapshot();
-                let pill = pill_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
-                if in_shelf_drag_area(logical_x, logical_y, pill) {
-                    let _ = start_drag_out(&self.core.shelf.items);
+                let (lx, ly) = self.to_logical(x, y);
+                let (cursor, scrub_action, dirty) = self.hits.on_pointer_move(lx, ly);
+                self.window.apply_cursor(cursor == CursorKind::Pointer);
+                if let Some(action) = scrub_action {
+                    self.dispatch_action(action);
+                } else if dirty {
+                    self.render_if_visible();
                 }
             }
-            PlatformEvent::PointerClicked { x, y } => {
-                if !self.core.hovered || !self.core.is_visible() {
+            PlatformEvent::PointerDown { x, y } => {
+                if !self.core.is_visible() {
                     return;
                 }
-                let logical_x = x / self.core.dpi_scale.max(0.5);
-                let logical_y = y / self.core.dpi_scale.max(0.5);
+                let (lx, ly) = self.to_logical(x, y);
+                let (_hit, dirty) = self.hits.on_pointer_down(lx, ly);
+                if dirty {
+                    self.render_if_visible();
+                }
+            }
+            PlatformEvent::PointerUp { x, y } => {
+                if !self.core.is_visible() {
+                    let _ = self.hits.cancel_interaction();
+                    return;
+                }
+                let (lx, ly) = self.to_logical(x, y);
+                let (maybe_action, dirty) = self.hits.on_pointer_up(lx, ly);
+                if let Some(action) = maybe_action {
+                    self.dispatch_action(action);
+                } else if dirty {
+                    self.render_if_visible();
+                }
+            }
+            PlatformEvent::PointerCancel => {
+                if self.hits.cancel_interaction() {
+                    self.render_if_visible();
+                }
+            }
+            PlatformEvent::MouseWheel { x, y, delta } => {
+                if !self.core.is_visible() {
+                    return;
+                }
+                let (lx, ly) = self.to_logical(x, y);
                 let snapshot = self.make_snapshot();
                 let pill = pill_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
-
-                if !self.core.shelf.is_empty() {
-                    if let Some(action) =
-                        hit_test_shelf(logical_x, logical_y, pill, self.core.shelf.len())
-                    {
-                        match action {
-                            ShelfAction::ClearAll => self.core.shelf.clear(),
-                            ShelfAction::RemoveIndex(idx) => {
-                                self.core.shelf.remove_at(idx);
-                            }
-                        }
-                        self.springs.set_targets(self.core.target());
-                        self.render_if_visible();
-                    }
-                    return;
+                if hit_test_pill(lx, ly, pill) {
+                    self.dispatch_action(UiAction::VolumeScrollDelta(delta));
                 }
-
-                if self.core.activities.active_primary().is_some() {
-                    return;
-                }
-
-                if self.core.media.track.is_some()
-                    || self.core.media.playback != PlaybackState::Stopped
-                {
-                    if let Some(action) = hit_test_media_controls(logical_x, logical_y, pill) {
-                        if let Some(ref smtc) = self.modules.smtc {
-                            smtc.send_control(action);
-                        }
-                    }
-                    return;
-                }
-
-                if self.core.config.modules.timer {
-                    if let Some(action) = hit_test_timer_controls(logical_x, logical_y, pill) {
-                        match action {
-                            TimerAction::ToggleStartPause => self.core.timer.toggle_start_pause(),
-                            TimerAction::Reset => self.core.timer.reset(),
-                            TimerAction::Preset25 => self.core.timer.set_preset_minutes(25),
-                            TimerAction::Preset5 => self.core.timer.set_preset_minutes(5),
-                        }
-                        self.sync_focus_timer_tick();
-                        self.springs.set_targets(self.core.target());
-                        self.render_if_visible();
-                    }
-                }
+            }
+            PlatformEvent::DragOutRequested { .. } => {
+                self.hits.cancel_interaction();
+                self.dispatch_action(UiAction::ShelfStartDragOut);
             }
             PlatformEvent::FullscreenChanged(is_fs) => {
                 let effects = self.core.apply_fullscreen(is_fs);
@@ -579,22 +622,15 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
             }
-            PlatformEvent::TimerSecondTick => {
-                let completed = self.core.timer.tick_one_second();
-                if completed {
-                    self.sync_focus_timer_tick();
-                    self.springs.set_targets(self.core.target());
-                }
-                self.render_if_visible();
+            PlatformEvent::TimerTick => {
+                let cmds = self.core.sync_timer(Instant::now());
+                self.execute_commands(cmds);
             }
             PlatformEvent::TrayToggleTimerRequested => {
                 if !self.core.config.modules.timer {
                     return;
                 }
-                self.core.timer.toggle_start_pause();
-                self.sync_focus_timer_tick();
-                self.springs.set_targets(self.core.target());
-                self.render_if_visible();
+                self.dispatch_action(UiAction::TimerToggle);
             }
             PlatformEvent::ShelfDragState(hovering) => {
                 if !self.core.config.modules.file_shelf {
@@ -657,8 +693,21 @@ impl<'a> NotchAppHandler for AppState<'a> {
         self.springs.step_all(self.spring_params, dt);
         let vis_active = self.visualizer.step_bars(dt);
         let snapshot = self.make_snapshot();
-        let _ = self.renderer.render(&snapshot, &self.core.theme);
+        let _ = self
+            .renderer
+            .render(&snapshot, &self.core.theme, &mut self.hits);
         self.springs.any_active() || vis_active
+    }
+
+    fn should_drag_out_on_down(&self, x: f32, y: f32) -> bool {
+        let (lx, ly) = self.to_logical(x, y);
+        self.hits
+            .hit_test(lx, ly)
+            .is_some_and(|region| region.draggable)
+    }
+
+    fn is_pointer_cursor(&self) -> bool {
+        self.hits.active_cursor() == CursorKind::Pointer
     }
 }
 
@@ -706,6 +755,7 @@ fn main() -> Result<()> {
 
     let springs = NotchSprings::from_core(&core);
     let visualizer = AudioVisualizer::default();
+    let mut hits = HitRegistry::default();
     let initial_snapshot = UiSnapshot {
         width: springs.width.value,
         height: springs.height.value,
@@ -713,6 +763,8 @@ fn main() -> Result<()> {
         content_opacity: springs.content_opacity.value.clamp(0.0, 1.0),
         offset_x: springs.offset_x.value,
         hovered: core.hovered,
+        active_card: core.resolved_card(),
+        available_cards: core.available_cards(),
         bars: visualizer.bars,
         osd: core.osd,
         battery: core.battery,
@@ -721,7 +773,7 @@ fn main() -> Result<()> {
         shelf: core.shelf_snapshot(),
         ..UiSnapshot::default()
     };
-    renderer.render(&initial_snapshot, &core.theme)?;
+    renderer.render(&initial_snapshot, &core.theme, &mut hits)?;
 
     let frame_waitable = renderer.frame_waitable();
     let mut app = AppState {
@@ -729,6 +781,7 @@ fn main() -> Result<()> {
         springs,
         spring_params,
         visualizer,
+        hits,
         renderer,
         window: &window,
         fullscreen_watcher: &fullscreen_watcher,

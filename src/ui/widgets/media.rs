@@ -1,6 +1,4 @@
-use crate::core::events::MediaControlAction;
 use crate::core::state::VISUALIZER_BARS;
-use crate::ui::geometry::PillRect;
 
 #[derive(Debug, Clone)]
 pub struct AudioVisualizer {
@@ -103,41 +101,6 @@ impl AudioVisualizer {
 
         self.is_active()
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct MediaButtonRects {
-    pub prev: (f32, f32, f32, f32),
-    pub play_pause: (f32, f32, f32, f32),
-    pub next: (f32, f32, f32, f32),
-}
-
-pub fn media_button_rects(pill: PillRect) -> MediaButtonRects {
-    let btn_y = pill.y + pill.height - 32.0;
-    let btn_size = 24.0;
-    let right_edge = pill.x + pill.width - 16.0;
-    MediaButtonRects {
-        prev: (right_edge - 84.0, btn_y, btn_size, btn_size),
-        play_pause: (right_edge - 54.0, btn_y, btn_size, btn_size),
-        next: (right_edge - 24.0, btn_y, btn_size, btn_size),
-    }
-}
-
-pub fn hit_test_media_controls(x: f32, y: f32, pill: PillRect) -> Option<MediaControlAction> {
-    let rects = media_button_rects(pill);
-    if point_in_rect(x, y, rects.prev) {
-        Some(MediaControlAction::Previous)
-    } else if point_in_rect(x, y, rects.play_pause) {
-        Some(MediaControlAction::TogglePlayPause)
-    } else if point_in_rect(x, y, rects.next) {
-        Some(MediaControlAction::Next)
-    } else {
-        None
-    }
-}
-
-fn point_in_rect(x: f32, y: f32, rect: (f32, f32, f32, f32)) -> bool {
-    x >= rect.0 && x <= rect.0 + rect.2 && y >= rect.1 && y <= rect.1 + rect.3
 }
 
 #[cfg(test)]
