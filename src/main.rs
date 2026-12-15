@@ -15,7 +15,8 @@ use windows::core::Result;
 use crate::core::config::{diff_modules, ModuleKind, NotchConfig};
 use crate::core::events::{PlatformCommand, PlatformEvent, PlaybackState, UiAction};
 use crate::core::state::{
-    NotchCore, StateEffects, UiSnapshot, CANVAS_MAX_HEIGHT, CANVAS_MAX_WIDTH, TOP_PADDING,
+    NotchCore, StateEffects, TransientAlert, UiSnapshot, CANVAS_MAX_HEIGHT, CANVAS_MAX_WIDTH,
+    TOP_PADDING,
 };
 use crate::platform::audio_loopback::AudioLoopbackMonitor;
 use crate::platform::config_watcher::{
@@ -35,14 +36,13 @@ use crate::platform::scripts::ScriptRunner;
 use crate::platform::system_osd::SystemOsdMonitor;
 use crate::platform::volume_osd::VolumeOsdMonitor;
 use crate::platform::window::{run_event_loop, NotchAppHandler, NotchWindow};
-use crate::ui::geometry::{hit_test_pill, pill_rect_from_snapshot};
+use crate::ui::geometry::{
+    bubble_rect_from_snapshot, hit_test_island, pill_rect_from_snapshot, IslandHit,
+};
 use crate::ui::hit_test::{CursorKind, HitRegistry};
 use crate::ui::renderer::Renderer;
 use crate::ui::spring::{NotchSprings, SpringParams};
 use crate::ui::widgets::media::AudioVisualizer;
-
-const OSD_TIMEOUT_MS: u32 = 2200;
-const NOTIFICATION_TIMEOUT_MS: u32 = 4500;
 
 struct OleGuard;
 
@@ -178,14 +178,20 @@ impl<'a> AppState<'a> {
             Some(t) => (t.title.clone(), t.artist.clone(), true),
             None => (String::new(), String::new(), false),
         };
+        let (primary_compact, _) = self.core.resolve_compact_slots();
         UiSnapshot {
             width: base.width,
             height: base.height,
             corner_radius: base.corner_radius,
             content_opacity: base.content_opacity,
             offset_x: base.offset_x,
+            bubble_width: base.bubble_width,
+            bubble_offset_x: base.bubble_offset_x,
+            bubble_opacity: base.bubble_opacity,
             hovered: base.hovered,
             active_card: self.core.resolved_card(),
+            primary_compact,
+            secondary_bubble: self.core.secondary_bubble_snapshot(),
             available_cards: self.core.available_cards(),
             title,
             artist,
@@ -194,14 +200,13 @@ impl<'a> AppState<'a> {
             art_revision: self.core.media.art_revision,
             media_position_ratio: self.core.media.position_ratio,
             bars: self.visualizer.bars,
-            osd: self.core.osd,
+            active_alert: self.core.active_alert.clone(),
             battery: self.core.battery,
             privacy: self.core.privacy,
             activity: self.core.active_activity_snapshot(),
             script_pill: self.core.active_script_pill(),
             timer: self.core.timer_snapshot(),
             shelf: self.core.shelf_snapshot(),
-            notification: self.core.notification.clone(),
         }
     }
 
@@ -230,6 +235,10 @@ impl<'a> AppState<'a> {
                     self.window.sync_focus_timer(interval);
                     self.springs.set_targets(self.core.target());
                 }
+                PlatformCommand::ScheduleAlertTimer(duration) => {
+                    self.window.sync_alert_timer(duration);
+                    self.springs.set_targets(self.core.target());
+                }
                 PlatformCommand::PlayTimerChime => {
                     self.window.play_chime();
                     self.springs.set_targets(self.core.target());
@@ -241,7 +250,6 @@ impl<'a> AppState<'a> {
                     // Phase C wires CoreAudio render volume stepping & capture mute toggle.
                 }
                 PlatformCommand::DismissNotification | PlatformCommand::ActivateNotification => {
-                    self.window.stop_notification_timer();
                     self.springs.set_targets(self.core.target());
                 }
                 PlatformCommand::RenderNow => {
@@ -321,7 +329,7 @@ impl<'a> AppState<'a> {
                     self.modules.volume_osd = None;
                     self.modules.system_osd = None;
                     let _ = set_keyboard_raw_input(self.window.hwnd, false);
-                    self.window.stop_osd_timer();
+                    self.window.sync_alert_timer(None);
                 }
                 ModuleKind::PrivacyDots => {
                     self.modules.privacy = None;
@@ -338,7 +346,6 @@ impl<'a> AppState<'a> {
                 }
                 ModuleKind::Notifications => {
                     self.modules.notifications = None;
-                    self.window.stop_notification_timer();
                 }
             }
         }
@@ -421,13 +428,17 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 let (lx, ly) = self.to_logical(x, y);
                 let snapshot = self.make_snapshot();
                 let pill = pill_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
-                let inside = hit_test_pill(lx, ly, pill);
+                let bubble = bubble_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
+                let hit = hit_test_island(lx, ly, pill, bubble);
+                let inside = hit != IslandHit::Outside;
 
                 self.window.set_click_through(!inside);
                 if !inside {
                     self.hits.cancel_interaction();
                 }
-                let effects = self.core.apply_hover(inside);
+                // Hovering the main pill expands; hovering only the detached bubble keeps it clickable without blocking swap clicks.
+                let expand = hit == IslandHit::MainPill;
+                let effects = self.core.apply_hover(expand);
                 self.apply_state_effects(effects);
             }
             PlatformEvent::PointerMove { x, y } => {
@@ -478,7 +489,8 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 let (lx, ly) = self.to_logical(x, y);
                 let snapshot = self.make_snapshot();
                 let pill = pill_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
-                if hit_test_pill(lx, ly, pill) {
+                let bubble = bubble_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
+                if hit_test_island(lx, ly, pill, bubble) != IslandHit::Outside {
                     self.dispatch_action(UiAction::VolumeScrollDelta(delta));
                 }
             }
@@ -554,8 +566,9 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 if !self.core.config.modules.system_osd {
                     return;
                 }
-                self.core.apply_volume(level, muted);
-                self.window.start_osd_timer(OSD_TIMEOUT_MS);
+                if let Some(dur) = self.core.apply_volume(level, muted) {
+                    self.window.sync_alert_timer(Some(dur));
+                }
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
             }
@@ -563,8 +576,9 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 if !self.core.config.modules.system_osd {
                     return;
                 }
-                self.core.apply_brightness(percent);
-                self.window.start_osd_timer(OSD_TIMEOUT_MS);
+                if let Some(dur) = self.core.apply_brightness(percent) {
+                    self.window.sync_alert_timer(Some(dur));
+                }
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
             }
@@ -572,8 +586,9 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 if !self.core.config.modules.system_osd {
                     return;
                 }
-                self.core.apply_caps_lock(enabled);
-                self.window.start_osd_timer(OSD_TIMEOUT_MS);
+                if let Some(dur) = self.core.apply_caps_lock(enabled) {
+                    self.window.sync_alert_timer(Some(dur));
+                }
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
             }
@@ -581,16 +596,17 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 if !self.core.config.modules.system_osd {
                     return;
                 }
-                if self.core.apply_power_status(percent, charging) {
-                    self.window.start_osd_timer(OSD_TIMEOUT_MS);
+                if let Some(dur) = self.core.apply_power_status(percent, charging) {
+                    self.window.sync_alert_timer(Some(dur));
                 }
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
             }
-            PlatformEvent::OsdExpired => {
-                if self.core.clear_osd() {
-                    self.springs.set_targets(self.core.target());
-                }
+            PlatformEvent::AlertExpired => {
+                let next = self.core.advance_alert();
+                self.window.sync_alert_timer(next);
+                self.springs.set_targets(self.core.target());
+                self.render_if_visible();
             }
             PlatformEvent::PrivacyChanged { camera, mic } => {
                 if self.core.apply_privacy(camera, mic) {
@@ -655,16 +671,11 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 if !self.core.config.modules.notifications {
                     return;
                 }
-                self.core.notification = Some(notif);
-                self.window.start_notification_timer(NOTIFICATION_TIMEOUT_MS);
+                if let Some(dur) = self.core.push_alert(TransientAlert::Notification(notif)) {
+                    self.window.sync_alert_timer(Some(dur));
+                }
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
-            }
-            PlatformEvent::NotificationExpired => {
-                if self.core.notification.take().is_some() {
-                    self.springs.set_targets(self.core.target());
-                    self.render_if_visible();
-                }
             }
             PlatformEvent::TrayExitRequested => {
                 self.core.handle_event(event);
@@ -762,11 +773,16 @@ fn main() -> Result<()> {
         corner_radius: springs.corner_radius.value,
         content_opacity: springs.content_opacity.value.clamp(0.0, 1.0),
         offset_x: springs.offset_x.value,
+        bubble_width: springs.bubble_width.value,
+        bubble_offset_x: springs.bubble_offset_x.value,
+        bubble_opacity: springs.bubble_opacity.value,
         hovered: core.hovered,
         active_card: core.resolved_card(),
+        primary_compact: core.resolve_compact_slots().0,
+        secondary_bubble: core.secondary_bubble_snapshot(),
         available_cards: core.available_cards(),
         bars: visualizer.bars,
-        osd: core.osd,
+        active_alert: core.active_alert.clone(),
         battery: core.battery,
         privacy: core.privacy,
         timer: core.timer_snapshot(),

@@ -24,7 +24,7 @@ use crate::core::activities::LiveActivityPayload;
 use crate::core::events::PlatformEvent;
 use crate::platform::window::WM_APP_WAKE;
 
-const PIPE_NAME: PCWSTR = w!(r"\\.\pipe\notch-ipc");
+const PIPE_NAMES: [PCWSTR; 2] = [w!(r"\\.\pipe\notch-ipc"), w!(r"\\.\pipe\ly-notch-ipc")];
 const MAX_CONCURRENT_SLOTS: usize = 32;
 const READ_BUF_BYTES: usize = 4096;
 const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -36,6 +36,7 @@ enum SlotState {
 }
 
 struct PipeSlot {
+    pipe_idx: usize,
     pipe: HANDLE,
     event: HANDLE,
     overlapped: Box<OVERLAPPED>,
@@ -45,10 +46,10 @@ struct PipeSlot {
 }
 
 impl PipeSlot {
-    fn new_connecting() -> Option<Self> {
+    fn new_connecting(pipe_idx: usize) -> Option<Self> {
         let pipe = unsafe {
             CreateNamedPipeW(
-                PIPE_NAME,
+                PIPE_NAMES[pipe_idx],
                 PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                 PIPE_UNLIMITED_INSTANCES,
@@ -70,6 +71,7 @@ impl PipeSlot {
         };
 
         let mut slot = Self {
+            pipe_idx,
             pipe,
             event,
             overlapped: Box::new(OVERLAPPED {
@@ -213,18 +215,25 @@ impl Drop for IpcServer {
 
 fn ipc_worker(stop_event: HANDLE, hwnd: HWND, event_tx: Sender<PlatformEvent>) {
     let mut slots: Vec<PipeSlot> = Vec::new();
-    if let Some(initial) = PipeSlot::new_connecting() {
-        slots.push(initial);
-    } else {
+    for pipe_idx in 0..PIPE_NAMES.len() {
+        if let Some(initial) = PipeSlot::new_connecting(pipe_idx) {
+            slots.push(initial);
+        }
+    }
+    if slots.is_empty() {
         return;
     }
 
     loop {
-        if !slots.iter().any(|s| s.state == SlotState::Connecting)
-            && slots.len() < MAX_CONCURRENT_SLOTS
-        {
-            if let Some(listener) = PipeSlot::new_connecting() {
-                slots.push(listener);
+        for pipe_idx in 0..PIPE_NAMES.len() {
+            if !slots
+                .iter()
+                .any(|s| s.state == SlotState::Connecting && s.pipe_idx == pipe_idx)
+                && slots.len() < MAX_CONCURRENT_SLOTS
+            {
+                if let Some(listener) = PipeSlot::new_connecting(pipe_idx) {
+                    slots.push(listener);
+                }
             }
         }
 
@@ -244,7 +253,7 @@ fn ipc_worker(stop_event: HANDLE, hwnd: HWND, event_tx: Sender<PlatformEvent>) {
         }
 
         let mut drop_slot = false;
-        let mut spawn_listener = false;
+        let mut spawn_pipe_idx: Option<usize> = None;
 
         {
             let slot = &mut slots[idx];
@@ -257,7 +266,7 @@ fn ipc_worker(stop_event: HANDLE, hwnd: HWND, event_tx: Sender<PlatformEvent>) {
                 SlotState::Connecting => {
                     if res.is_ok() {
                         slot.state = SlotState::Reading;
-                        spawn_listener = true;
+                        spawn_pipe_idx = Some(slot.pipe_idx);
                         if matches!(slot.begin_read(), ReadIssue::Closed) {
                             drop_slot = true;
                         }
@@ -283,9 +292,11 @@ fn ipc_worker(stop_event: HANDLE, hwnd: HWND, event_tx: Sender<PlatformEvent>) {
             let mut removed = slots.swap_remove(idx);
             removed.close();
         }
-        if spawn_listener && slots.len() < MAX_CONCURRENT_SLOTS {
-            if let Some(listener) = PipeSlot::new_connecting() {
-                slots.push(listener);
+        if let Some(pipe_idx) = spawn_pipe_idx {
+            if slots.len() < MAX_CONCURRENT_SLOTS {
+                if let Some(listener) = PipeSlot::new_connecting(pipe_idx) {
+                    slots.push(listener);
+                }
             }
         }
     }

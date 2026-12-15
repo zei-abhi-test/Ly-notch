@@ -29,10 +29,9 @@ use crate::platform::time::FrameClock;
 use crate::platform::tray::{TrayIcon, WM_APP_TRAY};
 
 pub const WM_APP_WAKE: u32 = WM_APP + 1;
-const OSD_TIMER_ID: usize = 1;
+const ALERT_TIMER_ID: usize = 1;
 const ACTIVITY_TIMER_ID: usize = 2;
 const FOCUS_TIMER_ID: usize = 3;
-const NOTIFICATION_TIMER_ID: usize = 4;
 
 pub struct NotchWindow {
     pub hwnd: HWND,
@@ -152,15 +151,16 @@ impl NotchWindow {
         }
     }
 
-    pub fn start_osd_timer(&self, duration_ms: u32) {
+    pub fn sync_alert_timer(&self, duration_ms: Option<u32>) {
         unsafe {
-            let _ = SetTimer(self.hwnd, OSD_TIMER_ID, duration_ms, None);
-        }
-    }
-
-    pub fn stop_osd_timer(&self) {
-        unsafe {
-            let _ = KillTimer(self.hwnd, OSD_TIMER_ID);
+            match duration_ms {
+                Some(ms) => {
+                    let _ = SetTimer(self.hwnd, ALERT_TIMER_ID, ms.max(1), None);
+                }
+                None => {
+                    let _ = KillTimer(self.hwnd, ALERT_TIMER_ID);
+                }
+            }
         }
     }
 
@@ -191,18 +191,6 @@ impl NotchWindow {
             }
         }
         self.active_focus_interval.set(interval_ms);
-    }
-
-    pub fn start_notification_timer(&self, duration_ms: u32) {
-        unsafe {
-            let _ = SetTimer(self.hwnd, NOTIFICATION_TIMER_ID, duration_ms.max(1), None);
-        }
-    }
-
-    pub fn stop_notification_timer(&self) {
-        unsafe {
-            let _ = KillTimer(self.hwnd, NOTIFICATION_TIMER_ID);
-        }
     }
 
     pub fn play_chime(&self) {
@@ -423,11 +411,11 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER => {
             match wparam.0 {
-                OSD_TIMER_ID => {
+                ALERT_TIMER_ID => {
                     unsafe {
-                        let _ = KillTimer(hwnd, OSD_TIMER_ID);
+                        let _ = KillTimer(hwnd, ALERT_TIMER_ID);
                     }
-                    emit_event(hwnd, PlatformEvent::OsdExpired);
+                    emit_event(hwnd, PlatformEvent::AlertExpired);
                 }
                 ACTIVITY_TIMER_ID => {
                     unsafe {
@@ -437,12 +425,6 @@ unsafe extern "system" fn wnd_proc(
                 }
                 FOCUS_TIMER_ID => {
                     emit_event(hwnd, PlatformEvent::TimerTick);
-                }
-                NOTIFICATION_TIMER_ID => {
-                    unsafe {
-                        let _ = KillTimer(hwnd, NOTIFICATION_TIMER_ID);
-                    }
-                    emit_event(hwnd, PlatformEvent::NotificationExpired);
                 }
                 _ => {}
             }
