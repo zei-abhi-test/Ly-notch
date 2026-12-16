@@ -1,15 +1,17 @@
 use std::mem::ManuallyDrop;
 
+use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
     D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1Image, ID2D1SolidColorBrush,
+    ID2D1Geometry, ID2D1Image, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -44,6 +46,7 @@ use crate::core::state::{
     ActivitySnapshot, RgbaColor, ScriptPillSnapshot, SecondaryBubbleSnapshot, SystemOsdKind,
     ThemeConfig, TransientAlert, UiSnapshot, CANVAS_MAX_WIDTH, TOP_PADDING, VISUALIZER_BARS,
 };
+use crate::core::sysmon::format_rate_kbps;
 use crate::core::timer::{TimerMode, TimerStatus};
 use crate::ui::geometry::{bubble_rect_from_snapshot, pill_rect_from_snapshot, PillRect};
 use crate::ui::hit_test::{ControlId, CursorKind, HitRegion, HitRegistry, RectF};
@@ -55,7 +58,7 @@ const MIC_DOT_COLOR: RgbaColor = RgbaColor::from_rgb_u8(0xF9, 0x73, 0x16);
 
 pub struct Renderer {
     _d3d_device: ID3D11Device,
-    _d2d_factory: ID2D1Factory1,
+    d2d_factory: ID2D1Factory1,
     _d2d_device: ID2D1Device,
     d2d_context: ID2D1DeviceContext,
     _dwrite_factory: IDWriteFactory,
@@ -221,7 +224,7 @@ impl Renderer {
 
         Ok(Self {
             _d3d_device: d3d_device,
-            _d2d_factory: d2d_factory,
+            d2d_factory,
             _d2d_device: d2d_device,
             d2d_context,
             _dwrite_factory: dwrite_factory,
@@ -341,6 +344,29 @@ impl Renderer {
         };
         let border_width = if snapshot.timer.alert_active { 1.8 } else { 1.0 };
 
+        let compact_h = if snapshot.active_alert.is_some() {
+            match snapshot.active_alert {
+                Some(TransientAlert::Notification(_)) => 54.0,
+                Some(TransientAlert::DeviceBanner { .. }) => 44.0,
+                Some(TransientAlert::SystemOsd(_)) => 38.0,
+                None => 32.0,
+            }
+        } else if snapshot.timer.alert_active {
+            44.0
+        } else {
+            match snapshot.primary_compact {
+                Some(CardKind::Activity) => 42.0,
+                Some(CardKind::Timer | CardKind::Shelf | CardKind::Audio | CardKind::SysMon) => 34.0,
+                _ => 32.0,
+            }
+        };
+        let expand_t = ((pill.height - compact_h) / (118.0 - compact_h).max(1.0)).clamp(0.0, 1.0);
+        let compact_alpha =
+            (1.0 - (expand_t / 0.35).clamp(0.0, 1.0)) * snapshot.content_opacity.max(0.85);
+        let expanded_alpha =
+            ((expand_t - 0.35) / 0.55).clamp(0.0, 1.0) * snapshot.content_opacity;
+        let interactive_expanded = expand_t > 0.75;
+
         unsafe {
             self.bg_brush.SetColor(&to_d2d_color(theme.background, 0.96));
             self.border_brush.SetColor(&to_d2d_color(border_color, 1.0));
@@ -360,45 +386,95 @@ impl Renderer {
             }));
 
             self.d2d_context.FillRoundedRectangle(&rounded, &self.bg_brush);
-            self.d2d_context
-                .DrawRoundedRectangle(&rounded, &self.border_brush, border_width, None);
+
+            let pill_geom: Option<ID2D1Geometry> = self
+                .d2d_factory
+                .CreateRoundedRectangleGeometry(&rounded)
+                .ok()
+                .map(|g| g.into());
+            let mut pushed_layer = false;
+            let mut layer_params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: rounded.rect,
+                geometricMask: ManuallyDrop::new(pill_geom),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            if layer_params.geometricMask.is_some() {
+                self.d2d_context.PushLayer(&layer_params, None);
+                pushed_layer = true;
+            }
 
             self.draw_privacy_dots(pill.x, pill.y, pill.width, pill.height, snapshot, hits);
 
-            if !snapshot.hovered && !snapshot.shelf.drag_hovering && snapshot.timer.alert_active {
-                self.draw_timer_alert_banner(pill, snapshot, theme, hits);
-            } else if !snapshot.hovered && !snapshot.shelf.drag_hovering {
-                if let Some(ref alert) = snapshot.active_alert {
-                    if snapshot.content_opacity > 0.01 {
-                        self.draw_transient_alert(pill, alert, snapshot.content_opacity, theme, hits);
+            if !snapshot.hovered && !snapshot.shelf.drag_hovering {
+                if compact_alpha > 0.01 {
+                    let mut c_snap = snapshot.clone();
+                    c_snap.content_opacity = compact_alpha;
+                    self.accent_brush
+                        .SetColor(&to_d2d_color(theme.accent, compact_alpha));
+                    self.surface_brush
+                        .SetColor(&to_d2d_color(theme.surface, compact_alpha));
+                    if c_snap.timer.alert_active {
+                        self.draw_timer_alert_banner(pill, &c_snap, theme, hits);
+                    } else if let Some(ref alert) = c_snap.active_alert {
+                        self.draw_transient_alert(pill, alert, compact_alpha, theme, hits);
+                    } else {
+                        self.draw_compact_primary(pill, &c_snap, theme);
                     }
-                } else {
-                    self.draw_compact_primary(pill, snapshot, theme);
+                    if c_snap.battery.known && c_snap.battery.percent <= 20 {
+                        self.draw_low_battery_ring(pill.x, pill.y, pill.height, &c_snap);
+                    }
+                } else if expanded_alpha > 0.01 {
+                    let mut e_snap = snapshot.clone();
+                    e_snap.content_opacity = expanded_alpha;
+                    hits.set_recording(false);
+                    self.draw_expanded_contents(pill, &e_snap, theme, hits);
+                    hits.set_recording(true);
                 }
-            } else if (snapshot.hovered || snapshot.shelf.drag_hovering)
-                && snapshot.content_opacity > 0.01
-            {
-                self.draw_card_tabs(pill, snapshot, theme, hits);
-                match snapshot.active_card {
-                    CardKind::Shelf => self.draw_expanded_shelf(pill, snapshot, theme, hits),
-                    CardKind::Activity => {
-                        if let Some(ref activity) = snapshot.activity {
-                            self.draw_expanded_activity(
-                                pill,
-                                activity,
-                                snapshot.content_opacity,
-                                theme,
-                                hits,
-                            );
-                        } else {
-                            self.draw_expanded_timer(pill, snapshot, theme, hits);
-                        }
+            } else {
+                if compact_alpha > 0.01 && !snapshot.shelf.drag_hovering {
+                    let mut c_snap = snapshot.clone();
+                    c_snap.content_opacity = compact_alpha;
+                    self.accent_brush
+                        .SetColor(&to_d2d_color(theme.accent, compact_alpha));
+                    self.surface_brush
+                        .SetColor(&to_d2d_color(theme.surface, compact_alpha));
+                    if c_snap.timer.alert_active {
+                        hits.set_recording(false);
+                        self.draw_timer_alert_banner(pill, &c_snap, theme, hits);
+                        hits.set_recording(true);
+                    } else if let Some(ref alert) = c_snap.active_alert {
+                        hits.set_recording(false);
+                        self.draw_transient_alert(pill, alert, compact_alpha, theme, hits);
+                        hits.set_recording(true);
+                    } else {
+                        self.draw_compact_primary(pill, &c_snap, theme);
                     }
-                    CardKind::Media => self.draw_expanded_media(pill, snapshot, theme, hits),
-                    CardKind::Timer => self.draw_expanded_timer(pill, snapshot, theme, hits),
-                    CardKind::Audio => self.draw_expanded_audio(pill, snapshot, theme, hits),
+                }
+                if expanded_alpha > 0.01 {
+                    let mut e_snap = snapshot.clone();
+                    e_snap.content_opacity = expanded_alpha;
+                    self.accent_brush
+                        .SetColor(&to_d2d_color(theme.accent, expanded_alpha.max(0.1)));
+                    self.surface_brush
+                        .SetColor(&to_d2d_color(theme.surface, expanded_alpha.max(0.1)));
+                    hits.set_recording(interactive_expanded);
+                    self.draw_expanded_contents(pill, &e_snap, theme, hits);
+                    hits.set_recording(true);
                 }
             }
+
+            if pushed_layer {
+                self.d2d_context.PopLayer();
+            }
+            ManuallyDrop::drop(&mut layer_params.geometricMask);
+            ManuallyDrop::drop(&mut layer_params.opacityBrush);
+
+            self.d2d_context
+                .DrawRoundedRectangle(&rounded, &self.border_brush, border_width, None);
 
             if let (Some(bubble_rect), Some(sec)) = (
                 bubble_rect_from_snapshot(snapshot, CANVAS_MAX_WIDTH, TOP_PADDING),
@@ -413,20 +489,44 @@ impl Renderer {
                 );
             }
 
-            if !snapshot.hovered
-                && !snapshot.shelf.drag_hovering
-                && snapshot.battery.known
-                && snapshot.battery.percent <= 20
-            {
-                self.draw_low_battery_ring(pill.x, pill.y, pill.height, snapshot);
-            }
-
             self.d2d_context.EndDraw(None, None)?;
             self.swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
             self.dcomp_device.Commit()?;
         }
 
         Ok(())
+    }
+
+    unsafe fn draw_expanded_contents(
+        &self,
+        pill: PillRect,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+        hits: &mut HitRegistry,
+    ) {
+        unsafe {
+            self.draw_card_tabs(pill, snapshot, theme, hits);
+            match snapshot.active_card {
+                CardKind::Shelf => self.draw_expanded_shelf(pill, snapshot, theme, hits),
+                CardKind::Activity => {
+                    if let Some(ref activity) = snapshot.activity {
+                        self.draw_expanded_activity(
+                            pill,
+                            activity,
+                            snapshot.content_opacity,
+                            theme,
+                            hits,
+                        );
+                    } else {
+                        self.draw_expanded_timer(pill, snapshot, theme, hits);
+                    }
+                }
+                CardKind::Media => self.draw_expanded_media(pill, snapshot, theme, hits),
+                CardKind::Timer => self.draw_expanded_timer(pill, snapshot, theme, hits),
+                CardKind::Audio => self.draw_expanded_audio(pill, snapshot, theme, hits),
+                CardKind::SysMon => self.draw_expanded_sysmon(pill, snapshot, theme),
+            }
+        }
     }
 
     unsafe fn draw_button(
@@ -522,11 +622,12 @@ impl Renderer {
         let y = pill.y + 10.0;
         for &card in &snapshot.available_cards {
             let (label, w) = match card {
-                CardKind::Media => ("Media", 48.0),
-                CardKind::Timer => ("Timer", 46.0),
-                CardKind::Audio => ("Audio", 46.0),
-                CardKind::Activity => ("Live", 42.0),
-                CardKind::Shelf => ("Shelf", 46.0),
+                CardKind::Media => ("Media", 44.0),
+                CardKind::Timer => ("Timer", 44.0),
+                CardKind::Audio => ("Audio", 44.0),
+                CardKind::SysMon => ("Stats", 44.0),
+                CardKind::Activity => ("Live", 38.0),
+                CardKind::Shelf => ("Shelf", 42.0),
             };
             let rect = RectF::new(x, y, w, 18.0);
             let active = snapshot.active_card == card;
@@ -544,7 +645,7 @@ impl Renderer {
                     hits,
                 );
             }
-            x += w + 6.0;
+            x += w + 5.0;
         }
     }
 
@@ -676,6 +777,28 @@ impl Renderer {
                 } else {
                     format!("VOL {}%", (snapshot.volume_level * 100.0).round() as u32)
                 };
+                let label_w: Vec<u16> = label.encode_utf16().collect();
+                let r = D2D_RECT_F {
+                    left: pill.x + 14.0,
+                    top: pill.y,
+                    right: pill.x + pill.width - 14.0,
+                    bottom: pill.y + pill.height,
+                };
+                unsafe {
+                    self.text_brush
+                        .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+                    self.d2d_context.DrawText(
+                        &label_w,
+                        &self.subtitle_format,
+                        &r,
+                        &self.text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+            Some(CardKind::SysMon) => {
+                let label = format!("CPU {:.0}%  MEM {:.0}%", snapshot.sysmon.latest.cpu_pct, snapshot.sysmon.latest.mem_pct);
                 let label_w: Vec<u16> = label.encode_utf16().collect();
                 let r = D2D_RECT_F {
                     left: pill.x + 14.0,
@@ -1232,7 +1355,7 @@ impl Renderer {
         }
 
         let vis_x = pill.x + 78.0;
-        let vis_bottom = pill.y + pill.height - 24.0;
+        let vis_bottom = pill.y + 92.0;
         unsafe {
             self.dot_brush
                 .SetColor(&to_d2d_color(media_accent, snapshot.content_opacity.max(0.85)));
@@ -1268,15 +1391,15 @@ impl Renderer {
             let dw: Vec<u16> = snapshot.media_duration_text.encode_utf16().collect();
             let er = D2D_RECT_F {
                 left: pill.x + 12.0,
-                top: pill.y + pill.height - 19.0,
+                top: pill.y + 98.0,
                 right: seek_left - 4.0,
-                bottom: pill.y + pill.height - 5.0,
+                bottom: pill.y + 112.0,
             };
             let dr = D2D_RECT_F {
                 left: seek_right + 4.0,
-                top: pill.y + pill.height - 19.0,
+                top: pill.y + 98.0,
                 right: pill.x + pill.width - 12.0,
-                bottom: pill.y + pill.height - 5.0,
+                bottom: pill.y + 112.0,
             };
             unsafe {
                 self.text_brush
@@ -1302,7 +1425,7 @@ impl Renderer {
 
         let seek_rect = RectF::new(
             seek_left,
-            pill.y + pill.height - 16.0,
+            pill.y + 100.0,
             (seek_right - seek_left).max(20.0),
             10.0,
         );
@@ -1344,7 +1467,7 @@ impl Renderer {
             slider: true,
         });
 
-        let btn_y = pill.y + pill.height - 46.0;
+        let btn_y = pill.y + 70.0;
         let right_edge = pill.x + pill.width - 14.0;
         let play_glyph = if snapshot.playback == PlaybackState::Playing {
             "||"
@@ -1555,7 +1678,7 @@ impl Renderer {
         if let Some(progress) = act.progress {
             let track_x = pill.x + 18.0;
             let track_w = (pill.width - 36.0).max(20.0);
-            let track_y = pill.y + pill.height - 18.0;
+            let track_y = pill.y + 98.0;
             let track = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: track_x,
@@ -1763,7 +1886,7 @@ impl Renderer {
             );
         }
 
-        let row_y = pill.y + pill.height - 32.0;
+        let row_y = pill.y + 84.0;
         if snapshot.timer.alert_active {
             unsafe {
                 self.draw_button(
@@ -1961,7 +2084,7 @@ impl Renderer {
             slider: true,
         });
 
-        let row_y = pill.y + pill.height - 32.0;
+        let row_y = pill.y + 84.0;
         if snapshot.audio_devices.is_empty() {
             let fallback_w: Vec<u16> = "Default Playback Output".encode_utf16().collect();
             let fr = D2D_RECT_F {
@@ -2021,7 +2144,7 @@ impl Renderer {
                     left: pill.x + 8.0,
                     top: pill.y + 30.0,
                     right: pill.x + pill.width - 8.0,
-                    bottom: pill.y + pill.height - 8.0,
+                    bottom: pill.y + 110.0,
                 },
                 radiusX: 18.0,
                 radiusY: 18.0,
@@ -2113,6 +2236,164 @@ impl Renderer {
                         true,
                         hits,
                     );
+                }
+            }
+        }
+    }
+
+    unsafe fn draw_expanded_sysmon(
+        &self,
+        pill: PillRect,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+    ) {
+        let s = &snapshot.sysmon.latest;
+        let card_w = 172.0;
+        let card_h = 35.0;
+        let left_x = pill.x + 14.0;
+        let right_x = pill.x + 194.0;
+        let row0_y = pill.y + 34.0;
+        let row1_y = pill.y + 75.0;
+
+        let cpu_val = format!("{:.0}%", s.cpu_pct);
+        let mem_val = if s.mem_total_gb > 0.1 {
+            format!("{:.0}% ({:.1}G)", s.mem_pct, s.mem_used_gb)
+        } else {
+            format!("{:.0}%", s.mem_pct)
+        };
+        let disk_val = if s.disk_mb_s >= 0.05 {
+            format!("{:.1}M/s", s.disk_mb_s)
+        } else {
+            format!("{:.0}%", s.disk_pct)
+        };
+        let net_val = format_rate_kbps(s.net_kbps);
+
+        unsafe {
+            self.draw_sparkline_card(
+                RectF::new(left_x, row0_y, card_w, card_h),
+                "CPU",
+                &cpu_val,
+                &snapshot.sysmon.cpu_hist,
+                RgbaColor::from_rgb_u8(0x38, 0xBD, 0xF8),
+                snapshot.content_opacity,
+                theme,
+            );
+            self.draw_sparkline_card(
+                RectF::new(right_x, row0_y, card_w, card_h),
+                "MEM",
+                &mem_val,
+                &snapshot.sysmon.mem_hist,
+                RgbaColor::from_rgb_u8(0x22, 0xC5, 0x5E),
+                snapshot.content_opacity,
+                theme,
+            );
+            self.draw_sparkline_card(
+                RectF::new(left_x, row1_y, card_w, card_h),
+                "DISK",
+                &disk_val,
+                &snapshot.sysmon.disk_hist,
+                RgbaColor::from_rgb_u8(0xF5, 0x9E, 0x0B),
+                snapshot.content_opacity,
+                theme,
+            );
+            self.draw_sparkline_card(
+                RectF::new(right_x, row1_y, card_w, card_h),
+                "NET",
+                &net_val,
+                &snapshot.sysmon.net_hist,
+                RgbaColor::from_rgb_u8(0xA7, 0x8B, 0xFA),
+                snapshot.content_opacity,
+                theme,
+            );
+        }
+    }
+
+    unsafe fn draw_sparkline_card(
+        &self,
+        rect: RectF,
+        title: &str,
+        value: &str,
+        history: &[f32],
+        accent: RgbaColor,
+        opacity: f32,
+        theme: &ThemeConfig,
+    ) {
+        let card_bg = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: rect.x,
+                top: rect.y,
+                right: rect.x + rect.width,
+                bottom: rect.y + rect.height,
+            },
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        let label_r = D2D_RECT_F {
+            left: rect.x + 8.0,
+            top: rect.y + 3.0,
+            right: rect.x + 56.0,
+            bottom: rect.y + 18.0,
+        };
+        let val_r = D2D_RECT_F {
+            left: rect.x + 54.0,
+            top: rect.y + 3.0,
+            right: rect.x + rect.width - 8.0,
+            bottom: rect.y + 18.0,
+        };
+        let title_w: Vec<u16> = title.encode_utf16().collect();
+        let value_w: Vec<u16> = value.encode_utf16().collect();
+
+        unsafe {
+            self.dot_brush
+                .SetColor(&to_d2d_color(theme.surface, opacity * 0.9));
+            self.d2d_context
+                .FillRoundedRectangle(&card_bg, &self.dot_brush);
+
+            self.text_brush
+                .SetColor(&to_d2d_color(accent, opacity));
+            self.d2d_context.DrawText(
+                &title_w,
+                &self.subtitle_format,
+                &label_r,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, opacity * 0.92));
+            self.d2d_context.DrawText(
+                &value_w,
+                &self.subtitle_format,
+                &val_r,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        if history.len() >= 2 {
+            let graph_x = rect.x + 8.0;
+            let graph_w = (rect.width - 16.0).max(8.0);
+            let graph_bottom = rect.y + rect.height - 4.0;
+            let graph_h = 12.0;
+            let step_x = graph_w / (history.len() - 1) as f32;
+
+            unsafe {
+                self.dot_brush
+                    .SetColor(&to_d2d_color(accent, opacity * 0.95));
+            }
+            for i in 0..(history.len() - 1) {
+                let p0 = D2D_POINT_2F {
+                    x: graph_x + (i as f32) * step_x,
+                    y: graph_bottom - history[i].clamp(0.0, 1.0) * graph_h,
+                };
+                let p1 = D2D_POINT_2F {
+                    x: graph_x + ((i + 1) as f32) * step_x,
+                    y: graph_bottom - history[i + 1].clamp(0.0, 1.0) * graph_h,
+                };
+                unsafe {
+                    self.d2d_context.DrawLine(p0, p1, &self.dot_brush, 1.4, None);
                 }
             }
         }

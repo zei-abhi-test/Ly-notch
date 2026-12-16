@@ -36,6 +36,7 @@ use crate::platform::media_smtc::SmtcMonitor;
 use crate::platform::notifications::{activate_notification_app, NotificationMonitor};
 use crate::platform::privacy::PrivacyMonitor;
 use crate::platform::scripts::ScriptRunner;
+use crate::platform::sysmon::SysMonCollector;
 use crate::platform::system_osd::SystemOsdMonitor;
 use crate::platform::volume_osd::VolumeOsdMonitor;
 use crate::platform::window::{run_event_loop, NotchAppHandler, NotchWindow};
@@ -153,6 +154,7 @@ struct AppState<'a> {
     springs: NotchSprings,
     spring_params: SpringParams,
     visualizer: AudioVisualizer,
+    sysmon: SysMonCollector,
     hits: HitRegistry,
     renderer: Renderer,
     window: &'a NotchWindow,
@@ -160,6 +162,7 @@ struct AppState<'a> {
     modules: ModuleHandles,
     config_path: PathBuf,
     start_instant: Instant,
+    sysmon_sampling: bool,
     bg_tx: Sender<PlatformEvent>,
     bg_rx: Receiver<PlatformEvent>,
 }
@@ -178,6 +181,19 @@ impl<'a> AppState<'a> {
         match self.core.activities.next_expiry_ms(self.now_ms()) {
             Some(ms) => self.window.start_activity_timer(ms.min(u32::MAX as u64) as u32),
             None => self.window.stop_activity_timer(),
+        }
+    }
+
+    fn sync_sysmon(&mut self) {
+        let should_run = self.core.is_sysmon_active();
+        if should_run && !self.sysmon_sampling {
+            self.sysmon_sampling = true;
+            let sample = self.sysmon.sample();
+            self.core.apply_sysmon_sample(sample);
+            self.window.sync_sysmon_timer(true);
+        } else if !should_run && self.sysmon_sampling {
+            self.sysmon_sampling = false;
+            self.window.sync_sysmon_timer(false);
         }
     }
 
@@ -225,6 +241,7 @@ impl<'a> AppState<'a> {
             script_pill: self.core.active_script_pill(),
             timer: self.core.timer_snapshot(),
             shelf: self.core.shelf_snapshot(),
+            sysmon: self.core.sysmon.snapshot(),
         }
     }
 
@@ -324,6 +341,7 @@ impl<'a> AppState<'a> {
 
     fn dispatch_action(&mut self, action: UiAction) {
         let cmds = self.core.handle_action(action, Instant::now());
+        self.sync_sysmon();
         self.execute_commands(cmds);
     }
 
@@ -335,6 +353,7 @@ impl<'a> AppState<'a> {
                 self.hits.cancel_interaction();
             }
         }
+        self.sync_sysmon();
 
         if effects.targets_changed {
             self.springs.set_targets(self.core.target());
@@ -409,6 +428,11 @@ impl<'a> AppState<'a> {
                 ModuleKind::Notifications => {
                     self.modules.notifications = None;
                 }
+                ModuleKind::SystemMonitor => {
+                    self.sysmon.reset();
+                    self.sysmon_sampling = false;
+                    self.window.sync_sysmon_timer(false);
+                }
             }
         }
         for kind in diff.enabled {
@@ -440,7 +464,7 @@ impl<'a> AppState<'a> {
                     self.modules.notifications =
                         NotificationMonitor::start(self.window.hwnd, self.bg_tx.clone());
                 }
-                ModuleKind::Visualizer | ModuleKind::Timer => {}
+                ModuleKind::Visualizer | ModuleKind::Timer | ModuleKind::SystemMonitor => {}
             }
         }
 
@@ -795,6 +819,15 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 let cmds = self.core.sync_timer(Instant::now());
                 self.execute_commands(cmds);
             }
+            PlatformEvent::SysMonTick => {
+                if self.core.is_sysmon_active() {
+                    let sample = self.sysmon.sample();
+                    self.core.apply_sysmon_sample(sample);
+                    self.render_if_visible();
+                } else {
+                    self.sync_sysmon();
+                }
+            }
             PlatformEvent::TrayToggleTimerRequested => {
                 if !self.core.config.modules.timer {
                     return;
@@ -969,6 +1002,7 @@ fn main() -> Result<()> {
         springs,
         spring_params,
         visualizer,
+        sysmon: SysMonCollector::new(),
         hits,
         renderer,
         window: &window,
@@ -976,6 +1010,7 @@ fn main() -> Result<()> {
         modules,
         config_path,
         start_instant: Instant::now(),
+        sysmon_sampling: false,
         bg_tx,
         bg_rx,
     };
