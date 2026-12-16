@@ -46,6 +46,7 @@ pub enum ControlId {
     TimerPreset(u32),
     TimerDismissAlert,
     ShelfClear,
+    ShelfDragAll,
     ShelfChip(usize),
     ActivityDismiss,
     NotificationDismiss,

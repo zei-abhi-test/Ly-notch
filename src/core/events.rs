@@ -49,7 +49,7 @@ pub enum UiAction {
     TimerDismissAlert,
     ShelfClear,
     ShelfRemove(usize),
-    ShelfStartDragOut,
+    ShelfStartDragOut(Option<usize>),
     ActivityDismiss,
     NotificationDismiss,
     NotificationActivate,
@@ -68,13 +68,19 @@ pub enum PlatformCommand {
     StartShelfDragOut(Vec<PathBuf>),
     AdjustVolumeSteps(i16),
     ToggleMicMute,
-    DismissNotification,
-    ActivateNotification,
+    DismissNotification(u32),
+    ActivateNotification {
+        id: u32,
+        app: String,
+        aumid: String,
+    },
     RenderNow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationPill {
+    pub id: u32,
+    pub aumid: String,
     pub app: String,
     pub title: String,
     pub body: String,
@@ -147,6 +153,8 @@ pub enum PlatformEvent {
     FilesDropped(Vec<PathBuf>),
     #[cfg_attr(not(feature = "notifications-winrt"), allow(dead_code))]
     NotificationReceived(NotificationPill),
+    #[cfg_attr(not(feature = "notifications-winrt"), allow(dead_code))]
+    NotificationRemoved(u32),
     TrayReloadRequested,
     TrayExitRequested,
 }

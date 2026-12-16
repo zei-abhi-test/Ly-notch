@@ -698,6 +698,18 @@ impl NotchCore {
         }
     }
 
+    #[cfg_attr(not(feature = "notifications-winrt"), allow(dead_code))]
+    pub fn remove_notification(&mut self, id: u32) -> Option<Option<u32>> {
+        self.alert_queue.retain(|a| {
+            !matches!(a, TransientAlert::Notification(n) if n.id == id)
+        });
+        if matches!(self.active_alert, Some(TransientAlert::Notification(ref n)) if n.id == id) {
+            Some(self.advance_alert())
+        } else {
+            None
+        }
+    }
+
     pub fn handle_action(&mut self, action: UiAction, now: Instant) -> Vec<PlatformCommand> {
         let mut cmds = Vec::new();
         match action {
@@ -779,9 +791,19 @@ impl NotchCore {
                 self.shelf.remove_at(idx);
                 cmds.push(PlatformCommand::RenderNow);
             }
-            UiAction::ShelfStartDragOut => {
-                if !self.shelf.is_empty() {
-                    cmds.push(PlatformCommand::StartShelfDragOut(self.shelf.items.clone()));
+            UiAction::ShelfStartDragOut(maybe_idx) => {
+                let paths = match maybe_idx {
+                    Some(idx) => self
+                        .shelf
+                        .items
+                        .get(idx)
+                        .cloned()
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                    None => self.shelf.items.clone(),
+                };
+                if !paths.is_empty() {
+                    cmds.push(PlatformCommand::StartShelfDragOut(paths));
                 }
             }
             UiAction::ActivityDismiss => {
@@ -792,15 +814,29 @@ impl NotchCore {
                 }
             }
             UiAction::NotificationDismiss => {
+                let notif_id = match &self.active_alert {
+                    Some(TransientAlert::Notification(n)) => Some(n.id),
+                    _ => None,
+                };
                 let next = self.advance_alert();
                 cmds.push(PlatformCommand::ScheduleAlertTimer(next));
-                cmds.push(PlatformCommand::DismissNotification);
+                if let Some(id) = notif_id {
+                    cmds.push(PlatformCommand::DismissNotification(id));
+                }
                 cmds.push(PlatformCommand::RenderNow);
             }
             UiAction::NotificationActivate => {
+                let notif_info = match &self.active_alert {
+                    Some(TransientAlert::Notification(n)) => {
+                        Some((n.id, n.app.clone(), n.aumid.clone()))
+                    }
+                    _ => None,
+                };
                 let next = self.advance_alert();
                 cmds.push(PlatformCommand::ScheduleAlertTimer(next));
-                cmds.push(PlatformCommand::ActivateNotification);
+                if let Some((id, app, aumid)) = notif_info {
+                    cmds.push(PlatformCommand::ActivateNotification { id, app, aumid });
+                }
                 cmds.push(PlatformCommand::RenderNow);
             }
             UiAction::VolumeScrollDelta(delta) => {
@@ -1262,5 +1298,65 @@ mod tests {
             core.active_alert,
             Some(TransientAlert::SystemOsd(SystemOsdKind::MicMute { muted: true }))
         ));
+    }
+
+    #[test]
+    fn notification_dismiss_and_external_removal() {
+        let t0 = Instant::now();
+        let mut core = NotchCore::default();
+        let n1 = NotificationPill {
+            id: 42,
+            aumid: "App!Id".into(),
+            app: "Mail".into(),
+            title: "Hello".into(),
+            body: "World".into(),
+        };
+        let n2 = NotificationPill {
+            id: 99,
+            aumid: "Chat!Id".into(),
+            app: "Chat".into(),
+            title: "Ping".into(),
+            body: "Check in".into(),
+        };
+        assert!(core.push_alert(TransientAlert::Notification(n1)).is_some());
+        assert!(core.push_alert(TransientAlert::Notification(n2)).is_none());
+
+        let cmds = core.handle_action(UiAction::NotificationDismiss, t0);
+        assert!(cmds.contains(&PlatformCommand::DismissNotification(42)));
+        assert!(matches!(
+            core.active_alert,
+            Some(TransientAlert::Notification(ref n)) if n.id == 99
+        ));
+
+        let next = core.remove_notification(99);
+        assert_eq!(next, Some(None));
+        assert!(core.active_alert.is_none());
+    }
+
+    #[test]
+    fn shelf_single_chip_drag_and_all_drag() {
+        let t0 = Instant::now();
+        let mut core = NotchCore::default();
+        core.shelf.add_paths(vec![
+            std::path::PathBuf::from(r"C:\a.txt"),
+            std::path::PathBuf::from(r"C:\b.txt"),
+        ]);
+
+        let single = core.handle_action(UiAction::ShelfStartDragOut(Some(1)), t0);
+        assert_eq!(
+            single,
+            vec![PlatformCommand::StartShelfDragOut(vec![std::path::PathBuf::from(
+                r"C:\b.txt"
+            )])]
+        );
+
+        let all = core.handle_action(UiAction::ShelfStartDragOut(None), t0);
+        assert_eq!(
+            all,
+            vec![PlatformCommand::StartShelfDragOut(vec![
+                std::path::PathBuf::from(r"C:\a.txt"),
+                std::path::PathBuf::from(r"C:\b.txt"),
+            ])]
+        );
     }
 }
