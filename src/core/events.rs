@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use crate::core::activities::{LiveActivityPayload, ScriptOutputPayload};
 use crate::core::config::LinkShortcutConfig;
+use crate::core::shelf::ShelfItem;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackState {
@@ -62,6 +63,8 @@ pub enum UiAction {
     ShelfClear,
     ShelfRemove(usize),
     ShelfStartDragOut(Option<usize>),
+    ShelfToggleAutoCapture,
+    ShelfRecallItem(usize),
     ActivityDismiss,
     NotificationDismiss,
     NotificationActivate,
@@ -84,6 +87,9 @@ pub enum PlatformCommand {
     ScheduleAlertTimer(Option<u32>),
     PlayTimerChime,
     StartShelfDragOut(Vec<PathBuf>),
+    CopyShelfItem(ShelfItem),
+    OpenShelfFile(PathBuf),
+    ScheduleShelfFlashTimer(u32),
     AdjustVolumeSteps(i16),
     SetVolumeLevel(f32),
     ToggleRenderMute,
@@ -183,6 +189,8 @@ pub enum PlatformEvent {
     TrayToggleTimerRequested,
     ShelfDragState(bool),
     FilesDropped(Vec<PathBuf>),
+    ClipboardChanged,
+    ShelfFlashExpired,
     #[cfg_attr(not(feature = "notifications-winrt"), allow(dead_code))]
     NotificationReceived(NotificationPill),
     #[cfg_attr(not(feature = "notifications-winrt"), allow(dead_code))]

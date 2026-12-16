@@ -1,6 +1,7 @@
 pub mod audio_devices;
 pub mod audio_loopback;
 pub mod browsers;
+pub mod clipboard;
 pub mod config_watcher;
 pub mod display;
 pub mod drop_shelf;

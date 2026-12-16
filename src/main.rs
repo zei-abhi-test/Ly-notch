@@ -13,13 +13,18 @@ use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::core::Result;
 
 use crate::core::config::{diff_modules, ModuleKind, NotchConfig};
-use crate::core::events::{PlatformCommand, PlatformEvent, PlaybackState, UiAction};
+use crate::core::events::{
+    CardKind, PlatformCommand, PlatformEvent, PlaybackState, UiAction,
+};
 use crate::core::state::{
     NotchCore, StateEffects, TransientAlert, UiSnapshot, CANVAS_MAX_HEIGHT, CANVAS_MAX_WIDTH,
     TOP_PADDING,
 };
 use crate::platform::audio_devices::{set_default_audio_endpoint, AudioDeviceMonitor};
 use crate::platform::audio_loopback::AudioLoopbackMonitor;
+use crate::platform::clipboard::{
+    capture_clipboard_on_update, copy_shelf_item_to_clipboard, open_shelf_file, ClipboardListener,
+};
 use crate::platform::config_watcher::{
     default_config_path, ensure_and_load_config, save_config_to_disk, ConfigWatcher,
 };
@@ -80,6 +85,7 @@ struct ModuleHandles {
     ipc: Option<IpcServer>,
     scripts: Option<ScriptRunner>,
     drop_shelf: Option<DropShelfTarget>,
+    clipboard: Option<ClipboardListener>,
     notifications: Option<NotificationMonitor>,
 }
 
@@ -125,6 +131,11 @@ impl ModuleHandles {
                 .modules
                 .file_shelf
                 .then(|| DropShelfTarget::register(hwnd, tx.clone()).ok())
+                .flatten(),
+            clipboard: cfg
+                .modules
+                .file_shelf
+                .then(|| ClipboardListener::start(hwnd).ok())
                 .flatten(),
             notifications: cfg
                 .modules
@@ -208,7 +219,8 @@ impl<'a> AppState<'a> {
             None => (String::new(), String::new(), false),
         };
         let (primary_compact, _) = self.core.resolve_compact_slots();
-        let (media_elapsed_text, media_duration_text) = self.core.media.formatted_times();
+        let now = Instant::now();
+        let (media_elapsed_text, media_duration_text) = self.core.media.formatted_times_live(now);
         UiSnapshot {
             width: base.width,
             height: base.height,
@@ -228,7 +240,7 @@ impl<'a> AppState<'a> {
             playback: self.core.media.playback,
             has_track,
             art_revision: self.core.media.art_revision,
-            media_position_ratio: self.core.media.position_ratio,
+            media_position_ratio: self.core.media.live_position_ratio(now),
             media_source_app: self.core.media.source_app.clone(),
             media_session_count: self.core.media.session_count,
             media_session_index: self.core.media.active_session_index,
@@ -294,6 +306,15 @@ impl<'a> AppState<'a> {
                 }
                 PlatformCommand::StartShelfDragOut(paths) => {
                     let _ = start_drag_out(&paths);
+                }
+                PlatformCommand::CopyShelfItem(item) => {
+                    let _ = copy_shelf_item_to_clipboard(&item);
+                }
+                PlatformCommand::OpenShelfFile(path) => {
+                    open_shelf_file(&path);
+                }
+                PlatformCommand::ScheduleShelfFlashTimer(ms) => {
+                    self.window.start_shelf_flash_timer(ms);
                 }
                 PlatformCommand::AdjustVolumeSteps(delta) => {
                     if let Some(ref vo) = self.modules.volume_osd {
@@ -414,8 +435,12 @@ impl<'a> AppState<'a> {
                     self.modules.loopback = None;
                     self.visualizer.set_stopped();
                     self.window.sync_media_timer(false);
-                    self.renderer
-                        .update_album_art(None, self.core.media.art_revision + 1);
+                    self.renderer.update_media_visuals(
+                        "",
+                        "",
+                        None,
+                        self.core.media.art_revision + 1,
+                    );
                 }
                 ModuleKind::Visualizer => {
                     self.modules.loopback = None;
@@ -440,6 +465,7 @@ impl<'a> AppState<'a> {
                 }
                 ModuleKind::FileShelf => {
                     self.modules.drop_shelf = None;
+                    self.modules.clipboard = None;
                 }
                 ModuleKind::Notifications => {
                     self.modules.notifications = None;
@@ -476,6 +502,7 @@ impl<'a> AppState<'a> {
                 ModuleKind::FileShelf => {
                     self.modules.drop_shelf =
                         DropShelfTarget::register(self.window.hwnd, self.bg_tx.clone()).ok();
+                    self.modules.clipboard = ClipboardListener::start(self.window.hwnd).ok();
                 }
                 ModuleKind::Notifications => {
                     self.modules.notifications =
@@ -612,7 +639,6 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 let (lx, ly) = self.to_logical(x, y);
                 let chip_idx = self.hits.hit_test(lx, ly).and_then(|region| match region.id {
                     ControlId::ShelfChip(idx) => Some(Some(idx)),
-                    ControlId::ShelfDragAll => Some(None),
                     _ => None,
                 });
                 self.hits.cancel_interaction();
@@ -653,20 +679,26 @@ impl<'a> NotchAppHandler for AppState<'a> {
             }
             PlatformEvent::MediaMetadataUpdated(track) => {
                 if self.core.apply_media_metadata(track) {
-                    let bytes = self
-                        .core
-                        .media
-                        .track
-                        .as_ref()
-                        .and_then(|t| t.album_art.as_deref());
-                    self.renderer
-                        .update_album_art(bytes, self.core.media.art_revision);
+                    let (title, artist, bytes) = match &self.core.media.track {
+                        Some(t) => (
+                            t.title.as_str(),
+                            t.artist.as_str(),
+                            t.album_art.as_deref(),
+                        ),
+                        None => ("", "", None),
+                    };
+                    self.renderer.update_media_visuals(
+                        title,
+                        artist,
+                        bytes,
+                        self.core.media.art_revision,
+                    );
                     self.springs.set_targets(self.core.target());
                     self.render_if_visible();
                 }
             }
             PlatformEvent::MediaPlaybackChanged(playback) => {
-                if self.core.apply_playback(playback) {
+                if self.core.apply_playback(playback, Instant::now()) {
                     self.modules.sync_loopback(
                         &self.core.config,
                         playback,
@@ -689,7 +721,9 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 position_ms,
                 duration_ms,
             } => {
-                let changed = self.core.apply_media_timeline(position_ms, duration_ms);
+                let changed = self
+                    .core
+                    .apply_media_timeline(position_ms, duration_ms, Instant::now());
                 self.window.sync_media_timer(
                     self.core.config.modules.media
                         && self.core.media.playback == PlaybackState::Playing
@@ -701,7 +735,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 }
             }
             PlatformEvent::MediaTick => {
-                if self.core.tick_media_second() {
+                if self.core.tick_media_second(Instant::now()) {
                     self.render_if_visible();
                 }
             }
@@ -896,6 +930,21 @@ impl<'a> NotchAppHandler for AppState<'a> {
                     self.render_if_visible();
                 }
             }
+            PlatformEvent::ClipboardChanged => {
+                if !self.core.config.modules.file_shelf || !self.core.shelf.auto_capture {
+                    return;
+                }
+                let entries = capture_clipboard_on_update();
+                if !entries.is_empty() && self.core.apply_clipboard_captured(entries) > 0 {
+                    self.springs.set_targets(self.core.target());
+                    self.render_if_visible();
+                }
+            }
+            PlatformEvent::ShelfFlashExpired => {
+                if self.core.shelf.copied_flash_id.take().is_some() {
+                    self.render_if_visible();
+                }
+            }
             PlatformEvent::TrayExitRequested => {
                 self.core.handle_event(event);
                 self.window.close();
@@ -916,10 +965,15 @@ impl<'a> NotchAppHandler for AppState<'a> {
             return false;
         }
 
+        let media_extrapolating = self.core.hovered
+            && self.core.resolved_card() == CardKind::Media
+            && self.core.media.is_extrapolating();
         if dt <= 0.0 {
             return self.springs.any_active()
                 || self.visualizer.is_active()
-                || self.core.is_sysmon_active();
+                || self.core.is_sysmon_active()
+                || media_extrapolating
+                || self.renderer.has_active_transitions();
         }
 
         self.springs.step_all(self.spring_params, dt);
@@ -935,7 +989,11 @@ impl<'a> NotchAppHandler for AppState<'a> {
         let _ = self
             .renderer
             .render(&snapshot, &self.core.theme, &mut self.hits);
-        self.springs.any_active() || vis_active || self.core.is_sysmon_active()
+        self.springs.any_active()
+            || vis_active
+            || self.core.is_sysmon_active()
+            || media_extrapolating
+            || self.renderer.has_active_transitions()
     }
 
     fn should_drag_out_on_down(&self, x: f32, y: f32) -> bool {

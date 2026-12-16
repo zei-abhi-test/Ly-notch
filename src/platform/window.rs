@@ -14,7 +14,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HTCLIENT, HTTRANSPARENT,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MB_ICONINFORMATION, MSG,
     MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CAPTURECHANGED, WM_CLIPBOARDUPDATE,
+    WM_DESTROY, WM_DISPLAYCHANGE,
     WM_DPICHANGED, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
     WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -34,6 +35,7 @@ const ACTIVITY_TIMER_ID: usize = 2;
 const FOCUS_TIMER_ID: usize = 3;
 const MEDIA_TIMER_ID: usize = 4;
 const SYSMON_TIMER_ID: usize = 5;
+const SHELF_FLASH_TIMER_ID: usize = 6;
 
 pub struct NotchWindow {
     pub hwnd: HWND,
@@ -244,6 +246,12 @@ impl NotchWindow {
             }
         }
         self.active_sysmon_timer.set(active);
+    }
+
+    pub fn start_shelf_flash_timer(&self, ms: u32) {
+        unsafe {
+            let _ = SetTimer(self.hwnd, SHELF_FLASH_TIMER_ID, ms.max(100), None);
+        }
     }
 
     pub fn play_chime(&self) {
@@ -524,8 +532,18 @@ unsafe extern "system" fn wnd_proc(
                 SYSMON_TIMER_ID => {
                     emit_event(hwnd, PlatformEvent::SysMonTick);
                 }
+                SHELF_FLASH_TIMER_ID => {
+                    unsafe {
+                        let _ = KillTimer(hwnd, SHELF_FLASH_TIMER_ID);
+                    }
+                    emit_event(hwnd, PlatformEvent::ShelfFlashExpired);
+                }
                 _ => {}
             }
+            LRESULT(0)
+        }
+        WM_CLIPBOARDUPDATE => {
+            emit_event(hwnd, PlatformEvent::ClipboardChanged);
             LRESULT(0)
         }
         WM_POWERBROADCAST => {
