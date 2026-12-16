@@ -27,7 +27,40 @@ pub enum MediaControlAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeatherIcon {
+    Sun,
+    PartlyCloudy,
+    Cloudy,
+    Rain,
+    Storm,
+    Snow,
+    Fog,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeatherData {
+    pub city: String,
+    pub temp_display: String,
+    pub condition: String,
+    pub icon: WeatherIcon,
+    pub loaded: bool,
+}
+
+impl Default for WeatherData {
+    fn default() -> Self {
+        Self {
+            city: "Weather".to_string(),
+            temp_display: "--°".to_string(),
+            condition: "Loading…".to_string(),
+            icon: WeatherIcon::Sun,
+            loaded: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardKind {
+    Dashboard,
     Media,
     Timer,
     Audio,
@@ -40,6 +73,7 @@ pub enum CardKind {
 impl CardKind {
     pub fn from_config_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "dashboard" | "home" => Some(Self::Dashboard),
             "media" => Some(Self::Media),
             "timer" => Some(Self::Timer),
             "audio" => Some(Self::Audio),
@@ -91,6 +125,10 @@ pub enum UiAction {
     OpenLink(usize),
     DeleteLink(usize),
     OpenAddLinkDialog,
+    CalendarPrevMonth,
+    CalendarNextMonth,
+    WeatherRefresh,
+    DashboardCycleStatus,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -112,6 +150,7 @@ pub enum PlatformCommand {
     ToggleMicMute,
     LaunchLink(LinkShortcutConfig),
     SaveConfigLinks,
+    RefreshWeather,
     OpenAddLinkDialog,
     DismissNotification(u32),
     ActivateNotification {
@@ -191,7 +230,10 @@ pub enum PlatformEvent {
     PrivacyChanged {
         camera: bool,
         mic: bool,
+        mic_app: Option<String>,
     },
+    WeatherUpdated(WeatherData),
+    WeatherTick,
     ActivityReceived(LiveActivityPayload),
     ActivityTick,
     ScriptModuleUpdated {

@@ -1,7 +1,10 @@
 pub mod activities;
+pub mod calendar;
 pub mod config;
 pub mod events;
+pub mod popups;
 pub mod shelf;
 pub mod state;
 pub mod sysmon;
+pub mod theme;
 pub mod timer;

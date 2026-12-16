@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-pub const SYSMON_HISTORY_LEN: usize = 61;
+pub const SYSMON_HISTORY_LEN: usize = 31;
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SysMonSample {
@@ -116,7 +116,8 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn sysmon_61_ring_buffer_shifts_and_tracks_sub_t() {
+    fn sysmon_31_ring_buffer_shifts_and_tracks_sub_t() {
+        assert_eq!(SYSMON_HISTORY_LEN, 31);
         let t0 = Instant::now();
         let mut state = SysMonState::default();
         state.push_sample(

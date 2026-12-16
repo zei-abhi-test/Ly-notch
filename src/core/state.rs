@@ -1,62 +1,34 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::core::activities::{
     ActivityQueue, ActivityStatus, LiveActivityPayload, ScriptOutputPayload,
 };
+use crate::core::calendar::{CalendarDate, CalendarView};
 use crate::core::config::{parse_hex_color, LinkShortcutConfig, NotchConfig};
 use crate::core::events::{
-    AudioOutputDevice, CardKind, MediaControlAction, MediaTrack, NotificationPill, PlatformCommand,
-    PlatformEvent, PlaybackState, UiAction,
+    AudioOutputDevice, CardKind, MediaControlAction, MediaTrack, PlatformCommand, PlatformEvent,
+    PlaybackState, UiAction, WeatherData,
 };
+pub use crate::core::popups::{PopupQueue, TransientAlert};
 use crate::core::shelf::{FileShelf, ShelfItemKind};
 use crate::core::sysmon::{SysMonSample, SysMonSnapshot, SysMonState};
+pub use crate::core::theme::{RgbaColor, ThemeConfig};
 use crate::core::timer::{FocusTimer, TimerMode, TimerStatus};
 
 pub const VISUALIZER_BARS: usize = 18;
-const MAX_QUEUED_ALERTS: usize = 8;
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RgbaColor {
-    pub r: f32,
-    pub g: f32,
-    pub b: f32,
-    pub a: f32,
-}
-
-impl RgbaColor {
-    pub const fn from_rgb_u8(r: u8, g: u8, b: u8) -> Self {
-        Self {
-            r: r as f32 / 255.0,
-            g: g as f32 / 255.0,
-            b: b as f32 / 255.0,
-            a: 1.0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ThemeConfig {
-    pub background: RgbaColor,
-    pub surface: RgbaColor,
-    pub text: RgbaColor,
-    pub accent: RgbaColor,
-    pub corner_radius_idle: f32,
-    pub corner_radius_expanded: f32,
-}
-
-impl Default for ThemeConfig {
-    fn default() -> Self {
-        Self {
-            background: RgbaColor::from_rgb_u8(0x09, 0x09, 0x0B),
-            surface: RgbaColor::from_rgb_u8(0x18, 0x18, 0x1B),
-            text: RgbaColor::from_rgb_u8(0xFA, 0xFA, 0xFA),
-            accent: RgbaColor::from_rgb_u8(0x38, 0xBD, 0xF8),
-            corner_radius_idle: 16.0,
-            corner_radius_expanded: 28.0,
-        }
-    }
-}
+pub const IDLE_PILL_WIDTH: f32 = 168.0;
+pub const IDLE_PILL_HEIGHT: f32 = 32.0;
+pub const IDLE_PILL_RADIUS: f32 = 16.0;
+pub const COMPACT_PILL_WIDTH: f32 = 248.0;
+pub const COMPACT_PILL_HEIGHT: f32 = 36.0;
+pub const COMPACT_PILL_RADIUS: f32 = 18.0;
+pub const EXPANDED_PANEL_WIDTH: f32 = 580.0;
+pub const EXPANDED_PANEL_HEIGHT: f32 = 268.0;
+pub const EXPANDED_PANEL_RADIUS: f32 = 24.0;
+pub const CANVAS_WIDTH: f32 = 664.0;
+pub const CANVAS_HEIGHT: f32 = 316.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PillTarget {
@@ -156,28 +128,6 @@ pub enum SystemOsdKind {
     ShelfSaved { count: usize },
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum TransientAlert {
-    SystemOsd(SystemOsdKind),
-    Notification(NotificationPill),
-    DeviceBanner {
-        title: String,
-        subtitle: String,
-        accent: RgbaColor,
-    },
-}
-
-impl TransientAlert {
-    pub fn duration_ms(&self) -> u32 {
-        match self {
-            Self::SystemOsd(SystemOsdKind::ShelfSaved { .. }) => 3000,
-            Self::SystemOsd(_) => 2200,
-            Self::Notification(_) => 4500,
-            Self::DeviceBanner { .. } => 3000,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BatteryState {
     pub known: bool,
@@ -195,11 +145,12 @@ impl Default for BatteryState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PrivacyState {
     pub camera_active: bool,
     pub mic_active: bool,
     pub mic_muted: bool,
+    pub mic_app: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -238,6 +189,7 @@ pub struct ShelfItemPreview {
     pub title: String,
     pub subtitle: String,
     pub is_file: bool,
+    pub file_path: Option<PathBuf>,
     pub bmp_bytes: Option<Vec<u8>>,
 }
 
@@ -299,15 +251,20 @@ pub struct UiSnapshot {
     pub sysmon_disk_ceil: f32,
     pub sysmon_net_ceil: f32,
     pub links: Vec<LinkShortcutConfig>,
+    pub calendar_today: CalendarDate,
+    pub calendar_view: CalendarView,
+    pub weather: WeatherData,
+    pub dashboard_status_mode: u8,
+    pub seek_bar_hover_t: f32,
 }
 
 impl Default for UiSnapshot {
     fn default() -> Self {
         let default_timer = FocusTimer::default();
         Self {
-            width: 148.0,
-            height: 32.0,
-            corner_radius: 16.0,
+            width: IDLE_PILL_WIDTH,
+            height: IDLE_PILL_HEIGHT,
+            corner_radius: IDLE_PILL_RADIUS,
             content_opacity: 0.0,
             offset_x: 0.0,
             offset_y: 0.0,
@@ -351,6 +308,11 @@ impl Default for UiSnapshot {
             sysmon_disk_ceil: 5.0,
             sysmon_net_ceil: 128.0,
             links: Vec::new(),
+            calendar_today: CalendarDate::default(),
+            calendar_view: CalendarView::from(CalendarDate::default()),
+            weather: WeatherData::default(),
+            dashboard_status_mode: 0,
+            seek_bar_hover_t: 0.0,
         }
     }
 }
@@ -362,8 +324,6 @@ pub struct StateEffects {
     pub visible: bool,
 }
 
-pub const CANVAS_MAX_WIDTH: f32 = 440.0;
-pub const CANVAS_MAX_HEIGHT: f32 = 160.0;
 pub const TOP_PADDING: f32 = 8.0;
 
 #[derive(Debug, Clone)]
@@ -377,8 +337,7 @@ pub struct NotchCore {
     pub config: NotchConfig,
     pub theme: ThemeConfig,
     pub media: MediaState,
-    pub active_alert: Option<TransientAlert>,
-    pub alert_queue: VecDeque<TransientAlert>,
+    pub popups: PopupQueue,
     pub battery: BatteryState,
     pub privacy: PrivacyState,
     pub volume_level: f32,
@@ -390,12 +349,17 @@ pub struct NotchCore {
     pub shelf: FileShelf,
     pub sysmon: SysMonState,
     pub active_card: Option<CardKind>,
+    pub calendar_today: CalendarDate,
+    pub calendar_view: CalendarView,
+    pub weather: WeatherData,
+    pub dashboard_status_mode: u8,
 }
 
 impl Default for NotchCore {
     fn default() -> Self {
         let config = NotchConfig::default();
         let theme = config.theme.to_theme_config();
+        let today = CalendarDate::default();
         Self {
             hovered: false,
             hidden_fullscreen: false,
@@ -403,11 +367,14 @@ impl Default for NotchCore {
             dpi: 96.0,
             dpi_scale: 1.0,
             should_exit: false,
+            weather: WeatherData {
+                city: config.dashboard.city.clone(),
+                ..WeatherData::default()
+            },
             config,
             theme,
             media: MediaState::default(),
-            active_alert: None,
-            alert_queue: VecDeque::new(),
+            popups: PopupQueue::default(),
             battery: BatteryState::default(),
             privacy: PrivacyState::default(),
             volume_level: 1.0,
@@ -419,38 +386,33 @@ impl Default for NotchCore {
             shelf: FileShelf::default(),
             sysmon: SysMonState::default(),
             active_card: None,
+            calendar_today: today,
+            calendar_view: CalendarView::from(today),
+            dashboard_status_mode: 0,
         }
     }
 }
 
 impl NotchCore {
     pub fn available_cards(&self) -> Vec<CardKind> {
-        let mut cards = Vec::new();
-        if self.config.modules.media
-            && (self.media.track.is_some() || self.media.playback != PlaybackState::Stopped)
-        {
-            cards.push(CardKind::Media);
-        }
+        let mut cards = vec![CardKind::Dashboard];
         if self.config.modules.timer {
             cards.push(CardKind::Timer);
-        }
-        if self.config.modules.system_osd {
-            cards.push(CardKind::Audio);
         }
         if self.config.modules.system_monitor {
             cards.push(CardKind::SysMon);
         }
+        if self.config.modules.system_osd {
+            cards.push(CardKind::Audio);
+        }
         if self.config.modules.links {
             cards.push(CardKind::Links);
-        }
-        if self.config.modules.ipc && !self.activities.is_empty() {
-            cards.push(CardKind::Activity);
         }
         if self.config.modules.file_shelf {
             cards.push(CardKind::Shelf);
         }
-        if cards.is_empty() {
-            cards.push(CardKind::Timer);
+        if self.config.modules.ipc && !self.activities.is_empty() {
+            cards.push(CardKind::Activity);
         }
         cards
     }
@@ -472,19 +434,11 @@ impl NotchCore {
             return CardKind::Timer;
         }
         if let Some(selected) = self.active_card {
-            if cards.contains(&selected) {
+            if selected == CardKind::Media || cards.contains(&selected) {
                 return selected;
             }
         }
-        if self.media.playback == PlaybackState::Playing && cards.contains(&CardKind::Media) {
-            CardKind::Media
-        } else if cards.contains(&CardKind::Activity) {
-            CardKind::Activity
-        } else if cards.contains(&CardKind::Media) {
-            CardKind::Media
-        } else {
-            cards[0]
-        }
+        CardKind::Dashboard
     }
 
     /// Resolve active compact primary + detached secondary slots for Split Dynamic Island mode.
@@ -522,7 +476,7 @@ impl NotchCore {
         if self.hovered
             || self.shelf.drag_hovering
             || self.timer.alert_active
-            || self.active_alert.is_some()
+            || self.popups.active.is_some()
         {
             return None;
         }
@@ -536,7 +490,7 @@ impl NotchCore {
                 progress: Some(self.timer.progress()),
                 accent: self.theme.accent,
             },
-            CardKind::Media => SecondaryBubbleSnapshot {
+            CardKind::Media | CardKind::Dashboard => SecondaryBubbleSnapshot {
                 kind: CardKind::Media,
                 glyph: if self.media.playback == PlaybackState::Playing {
                     "♫".to_string()
@@ -587,12 +541,12 @@ impl NotchCore {
     pub fn target(&self) -> PillTarget {
         if self.hidden_user {
             return PillTarget {
-                width: 148.0,
-                height: 32.0,
-                corner_radius: self.theme.corner_radius_idle,
+                width: IDLE_PILL_WIDTH,
+                height: IDLE_PILL_HEIGHT,
+                corner_radius: IDLE_PILL_RADIUS,
                 content_opacity: 0.0,
                 offset_x: 0.0,
-                offset_y: -(TOP_PADDING + 48.0),
+                offset_y: -(TOP_PADDING + IDLE_PILL_HEIGHT + 18.0),
                 bubble_width: 0.0,
                 bubble_offset_x: 0.0,
                 bubble_opacity: 0.0,
@@ -601,9 +555,9 @@ impl NotchCore {
 
         if self.is_hidden_fullscreen() {
             return PillTarget {
-                width: 148.0,
-                height: 32.0,
-                corner_radius: self.theme.corner_radius_idle,
+                width: IDLE_PILL_WIDTH,
+                height: IDLE_PILL_HEIGHT,
+                corner_radius: IDLE_PILL_RADIUS,
                 content_opacity: 0.0,
                 offset_x: 0.0,
                 offset_y: 0.0,
@@ -615,9 +569,9 @@ impl NotchCore {
 
         if self.hovered || self.shelf.drag_hovering {
             return PillTarget {
-                width: 380.0,
-                height: 118.0,
-                corner_radius: self.theme.corner_radius_expanded,
+                width: EXPANDED_PANEL_WIDTH,
+                height: EXPANDED_PANEL_HEIGHT,
+                corner_radius: EXPANDED_PANEL_RADIUS,
                 content_opacity: 1.0,
                 offset_x: 0.0,
                 offset_y: 0.0,
@@ -641,11 +595,12 @@ impl NotchCore {
             };
         }
 
-        if let Some(ref alert) = self.active_alert {
+        if let Some(ref alert) = self.popups.active {
             let (w, h, r) = match alert {
-                TransientAlert::SystemOsd(_) => (232.0, 38.0, 19.0),
-                TransientAlert::Notification(_) => (310.0, 54.0, 24.0),
-                TransientAlert::DeviceBanner { .. } => (264.0, 44.0, 22.0),
+                TransientAlert::SystemOsd(_) => (240.0, 38.0, 19.0),
+                TransientAlert::Notification(_) => (320.0, 54.0, 24.0),
+                TransientAlert::DeviceBanner { .. } => (276.0, 44.0, 22.0),
+                TransientAlert::PrivacyBanner { .. } => (276.0, 42.0, 21.0),
             };
             return PillTarget {
                 width: w,
@@ -664,24 +619,23 @@ impl NotchCore {
         if let Some(p_kind) = primary {
             let (base_w, base_h, radius, opacity) = match p_kind {
                 CardKind::Activity => (264.0, 42.0, 21.0, 1.0),
-                CardKind::Timer => (202.0, 34.0, 17.0, 1.0),
-                CardKind::Media => {
-                    let w = if self.media.playback == PlaybackState::Playing {
-                        184.0
-                    } else {
-                        164.0
-                    };
-                    (w, 32.0, 16.0, 1.0)
-                }
-                CardKind::Shelf => (180.0, 34.0, 17.0, 1.0),
-                CardKind::Audio => (180.0, 34.0, 17.0, 1.0),
-                CardKind::SysMon => (180.0, 34.0, 17.0, 1.0),
-                CardKind::Links => (180.0, 34.0, 17.0, 1.0),
+                CardKind::Timer
+                | CardKind::Media
+                | CardKind::Dashboard
+                | CardKind::Shelf
+                | CardKind::Audio
+                | CardKind::SysMon
+                | CardKind::Links => (
+                    COMPACT_PILL_WIDTH,
+                    COMPACT_PILL_HEIGHT,
+                    COMPACT_PILL_RADIUS,
+                    1.0,
+                ),
             };
 
             if secondary.is_some() {
                 let offset_x = -20.0;
-                let bubble_size = 34.0;
+                let bubble_size = 36.0;
                 let gap = 10.0;
                 let bubble_offset_x = offset_x + base_w * 0.5 + gap + bubble_size * 0.5;
                 return PillTarget {
@@ -712,9 +666,9 @@ impl NotchCore {
 
         if self.active_script_pill().is_some() {
             return PillTarget {
-                width: 220.0,
-                height: 34.0,
-                corner_radius: 17.0,
+                width: COMPACT_PILL_WIDTH,
+                height: COMPACT_PILL_HEIGHT,
+                corner_radius: COMPACT_PILL_RADIUS,
                 content_opacity: 1.0,
                 offset_x: 0.0,
                 offset_y: 0.0,
@@ -724,15 +678,10 @@ impl NotchCore {
             };
         }
 
-        let extra_w = if self.privacy.camera_active || self.privacy.mic_active {
-            16.0
-        } else {
-            0.0
-        };
         PillTarget {
-            width: 148.0 + extra_w,
-            height: 32.0,
-            corner_radius: self.theme.corner_radius_idle,
+            width: IDLE_PILL_WIDTH,
+            height: IDLE_PILL_HEIGHT,
+            corner_radius: IDLE_PILL_RADIUS,
             content_opacity: 0.0,
             offset_x: 0.0,
             offset_y: 0.0,
@@ -833,59 +782,16 @@ impl NotchCore {
     }
 
     pub fn push_alert(&mut self, alert: TransientAlert) -> Option<u32> {
-        let dur = alert.duration_ms();
-        match (&self.active_alert, &alert) {
-            (Some(TransientAlert::SystemOsd(_)), TransientAlert::SystemOsd(_)) => {
-                self.active_alert = Some(alert);
-                return Some(dur);
-            }
-            (None, _) => {
-                self.active_alert = Some(alert);
-                return Some(dur);
-            }
-            (Some(_), TransientAlert::SystemOsd(_)) => {
-                // Coalesce queued SystemOsd or replace front osd
-                if let Some(existing) = self
-                    .alert_queue
-                    .iter_mut()
-                    .find(|a| matches!(a, TransientAlert::SystemOsd(_)))
-                {
-                    *existing = alert;
-                } else if self.alert_queue.len() < MAX_QUEUED_ALERTS {
-                    self.alert_queue.push_back(alert);
-                }
-                return None;
-            }
-            (Some(_), _) => {
-                if self.alert_queue.len() < MAX_QUEUED_ALERTS {
-                    self.alert_queue.push_back(alert);
-                }
-                return None;
-            }
-        }
+        self.popups.push(alert)
     }
 
     pub fn advance_alert(&mut self) -> Option<u32> {
-        if let Some(next) = self.alert_queue.pop_front() {
-            let dur = next.duration_ms();
-            self.active_alert = Some(next);
-            Some(dur)
-        } else {
-            self.active_alert = None;
-            None
-        }
+        self.popups.advance()
     }
 
     #[cfg_attr(not(feature = "notifications-winrt"), allow(dead_code))]
     pub fn remove_notification(&mut self, id: u32) -> Option<Option<u32>> {
-        self.alert_queue.retain(|a| {
-            !matches!(a, TransientAlert::Notification(n) if n.id == id)
-        });
-        if matches!(self.active_alert, Some(TransientAlert::Notification(ref n)) if n.id == id) {
-            Some(self.advance_alert())
-        } else {
-            None
-        }
+        self.popups.remove_notification(id)
     }
 
     pub fn handle_action(&mut self, action: UiAction, now: Instant) -> Vec<PlatformCommand> {
@@ -1016,7 +922,7 @@ impl NotchCore {
                 }
             }
             UiAction::NotificationDismiss => {
-                let notif_id = match &self.active_alert {
+                let notif_id = match &self.popups.active {
                     Some(TransientAlert::Notification(n)) => Some(n.id),
                     _ => None,
                 };
@@ -1028,7 +934,7 @@ impl NotchCore {
                 cmds.push(PlatformCommand::RenderNow);
             }
             UiAction::NotificationActivate => {
-                let notif_info = match &self.active_alert {
+                let notif_info = match &self.popups.active {
                     Some(TransientAlert::Notification(n)) => {
                         Some((n.id, n.app.clone(), n.aumid.clone()))
                     }
@@ -1082,6 +988,23 @@ impl NotchCore {
             }
             UiAction::OpenAddLinkDialog => {
                 cmds.push(PlatformCommand::OpenAddLinkDialog);
+            }
+            UiAction::CalendarPrevMonth => {
+                self.calendar_view.prev_month();
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::CalendarNextMonth => {
+                self.calendar_view.next_month();
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::WeatherRefresh => {
+                self.weather.condition = "Updating…".to_string();
+                cmds.push(PlatformCommand::RefreshWeather);
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::DashboardCycleStatus => {
+                self.dashboard_status_mode = (self.dashboard_status_mode + 1) % 3;
+                cmds.push(PlatformCommand::RenderNow);
             }
         }
         cmds
@@ -1291,13 +1214,54 @@ impl NotchCore {
         }
     }
 
-    pub fn apply_privacy(&mut self, camera: bool, mic: bool) -> bool {
-        if self.privacy.camera_active == camera && self.privacy.mic_active == mic {
-            return false;
+    pub fn apply_privacy(
+        &mut self,
+        camera: bool,
+        mic: bool,
+        mic_app: Option<String>,
+    ) -> (bool, Option<u32>) {
+        if self.privacy.camera_active == camera
+            && self.privacy.mic_active == mic
+            && self.privacy.mic_app == mic_app
+        {
+            return (false, None);
         }
+        let mic_started = !self.privacy.mic_active && mic;
+        let cam_started = !self.privacy.camera_active && camera;
         self.privacy.camera_active = camera;
         self.privacy.mic_active = mic;
-        true
+        self.privacy.mic_app = mic_app.clone();
+
+        let dur = if self.config.modules.privacy_dots && cam_started {
+            self.push_alert(TransientAlert::PrivacyBanner {
+                title: "Camera in use".to_string(),
+                app: String::new(),
+                is_camera: true,
+                accent: RgbaColor::from_rgb_u8(0x22, 0xC5, 0x5E),
+            })
+        } else if self.config.modules.privacy_dots && mic_started {
+            self.push_alert(TransientAlert::PrivacyBanner {
+                title: "Microphone in use".to_string(),
+                app: mic_app.unwrap_or_default(),
+                is_camera: false,
+                accent: RgbaColor::from_rgb_u8(0xF9, 0x73, 0x16),
+            })
+        } else {
+            None
+        };
+        (true, dur)
+    }
+
+    pub fn apply_weather(&mut self, weather: WeatherData) {
+        self.weather = weather;
+    }
+
+    pub fn apply_local_date(&mut self, today: CalendarDate) {
+        let same_day = self.calendar_today == today;
+        self.calendar_today = today;
+        if !same_day {
+            self.calendar_view = CalendarView::from(today);
+        }
     }
 
     pub fn apply_activity(&mut self, payload: LiveActivityPayload, now_ms: u64) {
@@ -1341,6 +1305,10 @@ impl NotchCore {
                     title: item.kind.title(),
                     subtitle: item.kind.subtitle(),
                     is_file: matches!(item.kind, ShelfItemKind::File { .. }),
+                    file_path: match &item.kind {
+                        ShelfItemKind::File { path, .. } => Some(path.clone()),
+                        _ => None,
+                    },
                     bmp_bytes: match &item.kind {
                         ShelfItemKind::Image { bmp_bytes, .. } => Some(bmp_bytes.clone()),
                         _ => None,
@@ -1385,14 +1353,13 @@ impl NotchCore {
             self.media = MediaState::default();
         }
         if !config.modules.system_osd {
-            if matches!(self.active_alert, Some(TransientAlert::SystemOsd(_))) {
-                self.active_alert = None;
-            }
-            self.alert_queue
+            self.popups
                 .retain(|a| !matches!(a, TransientAlert::SystemOsd(_)));
         }
         if !config.modules.privacy_dots {
             self.privacy = PrivacyState::default();
+            self.popups
+                .retain(|a| !matches!(a, TransientAlert::PrivacyBanner { .. }));
         }
         if !config.modules.ipc {
             self.activities.clear();
@@ -1407,12 +1374,10 @@ impl NotchCore {
             self.sysmon.clear();
         }
         if !config.modules.notifications {
-            if matches!(self.active_alert, Some(TransientAlert::Notification(_))) {
-                self.active_alert = None;
-            }
-            self.alert_queue
+            self.popups
                 .retain(|a| !matches!(a, TransientAlert::Notification(_)));
         }
+        self.weather.city = config.dashboard.city.clone();
         self.scripts
             .retain(|id, _| config.script_modules.iter().any(|m| &m.id == id));
         self.config = config;
@@ -1555,7 +1520,7 @@ mod tests {
         let mut core = NotchCore::default();
         assert!(core.apply_volume(0.3, false).is_some());
         assert!(core.apply_volume(0.5, false).is_some()); // replaces active SystemOsd & resets timer
-        assert!(core.alert_queue.is_empty());
+        assert!(core.popups.queued.is_empty());
 
         assert!(core
             .push_alert(TransientAlert::DeviceBanner {
@@ -1564,16 +1529,16 @@ mod tests {
                 accent: RgbaColor::from_rgb_u8(0x22, 0xC5, 0x5E),
             })
             .is_none());
-        assert_eq!(core.alert_queue.len(), 1);
+        assert_eq!(core.popups.queued.len(), 1);
 
         let next_dur = core.advance_alert();
         assert!(next_dur.is_some());
         assert!(matches!(
-            core.active_alert,
+            core.popups.active,
             Some(TransientAlert::DeviceBanner { .. })
         ));
         assert!(core.advance_alert().is_none());
-        assert!(core.active_alert.is_none());
+        assert!(core.popups.active.is_none());
     }
 
     #[test]
@@ -1607,7 +1572,7 @@ mod tests {
         let dur = core.apply_audio_output_changed("AirPods Pro".into(), true);
         assert!(dur.is_some());
         assert!(matches!(
-            core.active_alert,
+            core.popups.active,
             Some(TransientAlert::DeviceBanner { .. })
         ));
 
@@ -1617,13 +1582,14 @@ mod tests {
         assert!(mic_dur.is_some());
         assert!(core.privacy.mic_muted);
         assert!(matches!(
-            core.active_alert,
+            core.popups.active,
             Some(TransientAlert::SystemOsd(SystemOsdKind::MicMute { muted: true }))
         ));
     }
 
     #[test]
     fn notification_dismiss_and_external_removal() {
+        use crate::core::events::NotificationPill;
         let t0 = Instant::now();
         let mut core = NotchCore::default();
         let n1 = NotificationPill {
@@ -1646,13 +1612,13 @@ mod tests {
         let cmds = core.handle_action(UiAction::NotificationDismiss, t0);
         assert!(cmds.contains(&PlatformCommand::DismissNotification(42)));
         assert!(matches!(
-            core.active_alert,
+            core.popups.active,
             Some(TransientAlert::Notification(ref n)) if n.id == 99
         ));
 
         let next = core.remove_notification(99);
         assert_eq!(next, Some(None));
-        assert!(core.active_alert.is_none());
+        assert!(core.popups.active.is_none());
     }
 
     #[test]
@@ -1697,12 +1663,12 @@ mod tests {
         }]);
         assert_eq!(dur, Some(3000));
         assert!(matches!(
-            core.active_alert,
+            core.popups.active,
             Some(TransientAlert::SystemOsd(SystemOsdKind::ShelfSaved { count: 1 }))
         ));
         assert_eq!(core.resolve_compact_slots(), (None, None));
         assert_eq!(core.advance_alert(), None);
-        assert!(core.active_alert.is_none());
+        assert!(core.popups.active.is_none());
     }
 
     #[test]
@@ -1723,7 +1689,51 @@ mod tests {
 
         let _ = core.apply_hover(false);
         let _ = core.apply_hover(true);
-        assert_eq!(core.resolved_card(), CardKind::Media);
+        assert_eq!(core.resolved_card(), CardKind::Dashboard);
+    }
+
+    #[test]
+    fn fixed_standardized_sizes_prevent_tab_resize_jumps() {
+        let t0 = Instant::now();
+        let mut core = NotchCore::default();
+
+        // Idle target = 168 x 32, r = 16
+        let idle = core.target();
+        assert_eq!((idle.width, idle.height, idle.corner_radius), (168.0, 32.0, 16.0));
+
+        // Compact active target = 248 x 36, r = 18
+        core.apply_media_metadata(Some(MediaTrack {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album_art: None,
+            source_app: "Spotify".into(),
+        }));
+        core.apply_playback(PlaybackState::Playing, t0);
+        let compact = core.target();
+        assert_eq!(
+            (compact.width, compact.height, compact.corner_radius),
+            (248.0, 36.0, 18.0)
+        );
+
+        // Expanded panel across ALL tabs stays fixed 580 x 268, r = 24
+        let _ = core.apply_hover(true);
+        for card in core.available_cards() {
+            let _ = core.handle_action(UiAction::SelectCard(card), t0);
+            let exp = core.target();
+            assert_eq!((exp.width, exp.height, exp.corner_radius), (580.0, 268.0, 24.0));
+        }
+    }
+
+    #[test]
+    fn privacy_mic_activation_emits_p2_banner_with_app_name() {
+        let mut core = NotchCore::default();
+        let (changed, dur) = core.apply_privacy(false, true, Some("Discord".into()));
+        assert!(changed);
+        assert_eq!(dur, Some(3000));
+        assert!(matches!(
+            core.popups.active,
+            Some(TransientAlert::PrivacyBanner { ref app, is_camera: false, .. }) if app == "Discord"
+        ));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::time::Instant;
 
@@ -6,18 +7,18 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
-    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES1,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_BRUSH_PROPERTIES, D2D1_DASH_STYLE_DASH, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, ID2D1Bitmap, ID2D1Bitmap1, ID2D1Device,
-    ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1Image,
-    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_DASH_STYLE_DASH,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    ID2D1Bitmap, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
+    ID2D1Geometry, ID2D1Image, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -49,18 +50,24 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::core::{w, Interface, Result};
 
-use crate::core::events::{CardKind, NotificationPill, PlaybackState, UiAction};
+use crate::core::calendar::build_month_cells;
+use crate::core::events::{CardKind, NotificationPill, PlaybackState, UiAction, WeatherIcon};
 use crate::core::state::{
     ActivitySnapshot, RgbaColor, ScriptPillSnapshot, SecondaryBubbleSnapshot, ShelfItemPreview,
-    SystemOsdKind, ThemeConfig, TransientAlert, UiSnapshot, CANVAS_MAX_WIDTH, TOP_PADDING,
-    VISUALIZER_BARS,
+    SystemOsdKind, ThemeConfig, TransientAlert, UiSnapshot, CANVAS_WIDTH, COMPACT_PILL_HEIGHT,
+    EXPANDED_PANEL_HEIGHT, IDLE_PILL_HEIGHT, TOP_PADDING, VISUALIZER_BARS,
 };
 use crate::core::sysmon::format_rate_kbps;
 use crate::core::timer::{TimerMode, TimerStatus};
+use crate::platform::icons::{
+    extract_file_icon_bgra, extract_shell_icon_bgra, resolve_media_app_exe, ExtractedIcon,
+};
 use crate::ui::geometry::{bubble_rect_from_snapshot, pill_rect_from_snapshot, PillRect};
 use crate::ui::hit_test::{ControlId, CursorKind, HitRegion, HitRegistry, RectF};
+use crate::ui::icons::{draw_vector_icon, VectorIcon};
 use crate::ui::widgets::activity::status_color;
 use crate::ui::widgets::audio::format_audio_device_name;
+use crate::ui::widgets::dashboard::{compute_bento_layout, short_source_badge};
 use crate::ui::widgets::links::{browser_accent_color, domain_subtitle, short_browser_tag};
 use crate::ui::widgets::osd::present_system_osd;
 use crate::ui::widgets::shelf::shelf_badge_color;
@@ -87,6 +94,8 @@ pub struct Renderer {
     title_format: IDWriteTextFormat,
     subtitle_format: IDWriteTextFormat,
     center_format: IDWriteTextFormat,
+    small_center_format: IDWriteTextFormat,
+    large_format: IDWriteTextFormat,
     wic_factory: IWICImagingFactory,
     album_bitmap: Option<ID2D1Bitmap1>,
     album_accent: Option<RgbaColor>,
@@ -100,6 +109,7 @@ pub struct Renderer {
     track_transition_start: Option<Instant>,
     dashed_stroke: Option<ID2D1StrokeStyle>,
     shelf_thumbs: Vec<(u64, ID2D1Bitmap1)>,
+    icon_cache: HashMap<String, Option<ID2D1Bitmap1>>,
     swap_chain: IDXGISwapChain1,
     frame_waitable: HANDLE,
     target_bitmap: Option<ID2D1Bitmap1>,
@@ -227,6 +237,36 @@ impl Renderer {
             let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             fmt
         };
+        let small_center_format = unsafe {
+            let fmt = dwrite_factory.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                9.5,
+                w!("en-US"),
+            )?;
+            configure_ellipsis_trimming(&dwrite_factory, &fmt);
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            fmt
+        };
+        let large_format = unsafe {
+            let fmt = dwrite_factory.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                22.0,
+                w!("en-US"),
+            )?;
+            configure_ellipsis_trimming(&dwrite_factory, &fmt);
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            fmt
+        };
 
         let wic_factory: IWICImagingFactory =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
@@ -268,6 +308,8 @@ impl Renderer {
             title_format,
             subtitle_format,
             center_format,
+            small_center_format,
+            large_format,
             wic_factory,
             album_bitmap: None,
             album_accent: None,
@@ -281,6 +323,7 @@ impl Renderer {
             track_transition_start: None,
             dashed_stroke,
             shelf_thumbs: Vec::new(),
+            icon_cache: HashMap::new(),
             swap_chain,
             frame_waitable,
             target_bitmap: Some(target_bitmap),
@@ -385,6 +428,46 @@ impl Renderer {
         }
     }
 
+    fn cache_extracted_icon(&mut self, key: String, extracted: Option<ExtractedIcon>) {
+        let bmp = extracted
+            .and_then(|ic| create_d2d_bitmap_from_bgra(&self.d2d_context, ic.width, ic.height, &ic.bgra));
+        self.icon_cache.insert(key, bmp);
+    }
+
+    fn sync_cached_icons(&mut self, snapshot: &UiSnapshot) {
+        if self.icon_cache.len() > 96 {
+            self.icon_cache.clear();
+        }
+        for link in snapshot.links.iter().take(6) {
+            if !link.browser_exe.is_empty() {
+                let key = format!("exe:{}", link.browser_exe);
+                if !self.icon_cache.contains_key(&key) {
+                    let extracted = extract_shell_icon_bgra(&self.wic_factory, &link.browser_exe, false);
+                    self.cache_extracted_icon(key, extracted);
+                }
+            }
+        }
+        for item in snapshot.shelf.items.iter().take(6) {
+            if item.is_file {
+                if let Some(ref p) = item.file_path {
+                    let key = format!("file:{}", p.to_string_lossy());
+                    if !self.icon_cache.contains_key(&key) {
+                        let extracted = extract_file_icon_bgra(&self.wic_factory, p);
+                        self.cache_extracted_icon(key, extracted);
+                    }
+                }
+            }
+        }
+        if !snapshot.media_source_app.is_empty() {
+            let key = format!("media:{}", snapshot.media_source_app);
+            if !self.icon_cache.contains_key(&key) {
+                let extracted = resolve_media_app_exe(&snapshot.media_source_app)
+                    .and_then(|exe| extract_shell_icon_bgra(&self.wic_factory, &exe, false));
+                self.cache_extracted_icon(key, extracted);
+            }
+        }
+    }
+
     pub fn resize_and_set_dpi(&mut self, width_px: u32, height_px: u32, dpi: f32) -> Result<()> {
         let width_px = width_px.max(1);
         let height_px = height_px.max(1);
@@ -435,6 +518,7 @@ impl Renderer {
     ) -> Result<()> {
         hits.clear();
         self.sync_shelf_thumbs(&snapshot.shelf.items);
+        self.sync_cached_icons(snapshot);
         if self
             .track_transition_start
             .is_some_and(|t| t.elapsed().as_secs_f32() >= TRACK_TRANSITION_SECS)
@@ -443,7 +527,30 @@ impl Renderer {
             self.prev_bitmap = None;
         }
 
-        let pill = pill_rect_from_snapshot(snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
+        let compact_h = if snapshot.active_alert.is_some() {
+            match snapshot.active_alert {
+                Some(TransientAlert::Notification(_)) => 54.0,
+                Some(TransientAlert::DeviceBanner { .. }) => 44.0,
+                Some(TransientAlert::PrivacyBanner { .. }) => 42.0,
+                Some(TransientAlert::SystemOsd(_)) => 38.0,
+                None => IDLE_PILL_HEIGHT,
+            }
+        } else if snapshot.timer.alert_active {
+            44.0
+        } else if snapshot.primary_compact.is_some() {
+            COMPACT_PILL_HEIGHT
+        } else {
+            IDLE_PILL_HEIGHT
+        };
+        let target_exp_h = EXPANDED_PANEL_HEIGHT;
+
+        let mut pill = pill_rect_from_snapshot(snapshot, CANVAS_WIDTH, TOP_PADDING);
+        if (pill.height - compact_h).abs() < 0.05 || (pill.height - target_exp_h).abs() < 0.05 {
+            pill.x = pill.x.round();
+            pill.y = pill.y.round();
+            pill.width = pill.width.round();
+            pill.height = pill.height.round();
+        }
 
         let rounded = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
@@ -459,27 +566,11 @@ impl Renderer {
         let border_color = if snapshot.timer.alert_active {
             theme.accent
         } else {
-            theme.surface
+            theme.border
         };
         let border_width = if snapshot.timer.alert_active { 1.8 } else { 1.0 };
 
-        let compact_h = if snapshot.active_alert.is_some() {
-            match snapshot.active_alert {
-                Some(TransientAlert::Notification(_)) => 54.0,
-                Some(TransientAlert::DeviceBanner { .. }) => 44.0,
-                Some(TransientAlert::SystemOsd(_)) => 38.0,
-                None => 32.0,
-            }
-        } else if snapshot.timer.alert_active {
-            44.0
-        } else {
-            match snapshot.primary_compact {
-                Some(CardKind::Activity) => 42.0,
-                Some(CardKind::Timer | CardKind::Shelf | CardKind::Audio | CardKind::SysMon) => 34.0,
-                _ => 32.0,
-            }
-        };
-        let expand_t = ((pill.height - compact_h) / (118.0 - compact_h).max(1.0)).clamp(0.0, 1.0);
+        let expand_t = ((pill.height - compact_h) / (target_exp_h - compact_h).max(1.0)).clamp(0.0, 1.0);
         let compact_alpha =
             (1.0 - (expand_t / 0.35).clamp(0.0, 1.0)) * snapshot.content_opacity.max(0.85);
         let expanded_alpha =
@@ -487,7 +578,7 @@ impl Renderer {
         let interactive_expanded = expand_t > 0.75;
         let hero_cover_morph = expand_t > 0.02
             && expand_t < 0.98
-            && snapshot.active_card == CardKind::Media
+            && matches!(snapshot.active_card, CardKind::Media | CardKind::Dashboard)
             && snapshot.primary_compact == Some(CardKind::Media)
             && !snapshot.shelf.drag_hovering
             && !snapshot.timer.alert_active
@@ -594,9 +685,16 @@ impl Renderer {
             }
 
             if hero_cover_morph {
-                let hx = lerp(pill.x + 8.0, pill.x + 14.0, expand_t);
-                let hy = lerp(pill.y + 5.0, pill.y + 34.0, expand_t);
-                let hsz = lerp(22.0, 60.0, expand_t);
+                let (target_x, target_y, target_sz) = if snapshot.active_card == CardKind::Dashboard {
+                    let bento = compute_bento_layout(pill, 34.0);
+                    (bento.top_left.x + 12.0, bento.top_left.y + 12.0, 58.0)
+                } else {
+                    (pill.x + 14.0, pill.y + 34.0, 60.0)
+                };
+                let start_cy = pill.y + compact_h * 0.5;
+                let hx = lerp(pill.x + 8.0, target_x, expand_t);
+                let hy = lerp(start_cy - 12.0, target_y, expand_t);
+                let hsz = lerp(24.0, target_sz, expand_t);
                 let hr = lerp(6.0, 12.0, expand_t);
                 self.draw_media_cover(
                     RectF::new(hx, hy, hsz, hsz),
@@ -616,7 +714,7 @@ impl Renderer {
                 .DrawRoundedRectangle(&rounded, &self.border_brush, border_width, None);
 
             if let (Some(bubble_rect), Some(sec)) = (
-                bubble_rect_from_snapshot(snapshot, CANVAS_MAX_WIDTH, TOP_PADDING),
+                bubble_rect_from_snapshot(snapshot, CANVAS_WIDTH, TOP_PADDING),
                 snapshot.secondary_bubble.as_ref(),
             ) {
                 self.draw_detached_bubble(
@@ -646,6 +744,7 @@ impl Renderer {
         unsafe {
             self.draw_card_tabs(pill, snapshot, theme, hits);
             match snapshot.active_card {
+                CardKind::Dashboard => self.draw_expanded_dashboard(pill, snapshot, theme, hits),
                 CardKind::Shelf => self.draw_expanded_shelf(pill, snapshot, theme, hits),
                 CardKind::Activity => {
                     if let Some(ref activity) = snapshot.activity {
@@ -674,6 +773,38 @@ impl Renderer {
         id: ControlId,
         rect: RectF,
         radius: f32,
+        label: &str,
+        active_highlight: bool,
+        opacity: f32,
+        theme: &ThemeConfig,
+        action: UiAction,
+        draggable: bool,
+        hits: &mut HitRegistry,
+    ) {
+        unsafe {
+            self.draw_button_with_icon(
+                id,
+                rect,
+                radius,
+                None,
+                label,
+                active_highlight,
+                opacity,
+                theme,
+                action,
+                draggable,
+                hits,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_button_with_icon(
+        &self,
+        id: ControlId,
+        rect: RectF,
+        radius: f32,
+        icon: Option<VectorIcon>,
         label: &str,
         active_highlight: bool,
         opacity: f32,
@@ -724,11 +855,12 @@ impl Renderer {
             radiusX: radius,
             radiusY: radius,
         };
-        let pad_x = if rect.width > 14.0 { 4.0 } else { 1.0 };
+        let text_left_pad = if icon.is_some() { 20.0 } else if rect.width > 14.0 { 4.0 } else { 1.0 };
+        let text_right_pad = if rect.width > 14.0 { 4.0 } else { 1.0 };
         let clip_rect = D2D_RECT_F {
-            left: rect.x + pad_x,
+            left: rect.x + text_left_pad,
             top: rect.y,
-            right: (rect.x + rect.width - pad_x).max(rect.x + pad_x + 1.0),
+            right: (rect.x + rect.width - text_right_pad).max(rect.x + text_left_pad + 1.0),
             bottom: rect.y + rect.height,
         };
         let label_w: Vec<u16> = label.encode_utf16().collect();
@@ -736,6 +868,17 @@ impl Renderer {
         unsafe {
             self.dot_brush.SetColor(&to_d2d_color(base, fill_alpha));
             self.d2d_context.FillRoundedRectangle(&bg, &self.dot_brush);
+            if let Some(ico) = icon {
+                self.text_brush.SetColor(&to_d2d_color(text_color, opacity));
+                draw_vector_icon(
+                    &self.d2d_context,
+                    &self.text_brush,
+                    ico,
+                    rect.x + 11.0,
+                    rect.y + rect.height * 0.5,
+                    11.0,
+                );
+            }
             self.d2d_context
                 .PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             self.text_brush.SetColor(&to_d2d_color(text_color, opacity));
@@ -772,13 +915,14 @@ impl Renderer {
         let max_right = pill.x + pill.width - 32.0;
         for &card in &snapshot.available_cards {
             let (label, w) = match card {
-                CardKind::Media => ("Media", 42.0),
-                CardKind::Timer => ("Timer", 42.0),
-                CardKind::Audio => ("Audio", 42.0),
-                CardKind::SysMon => ("Stats", 40.0),
-                CardKind::Links => ("Links", 40.0),
-                CardKind::Activity => ("Live", 34.0),
-                CardKind::Shelf => ("Shelf", 40.0),
+                CardKind::Dashboard => ("Dashboard", 82.0),
+                CardKind::Media => ("Media", 58.0),
+                CardKind::Timer => ("Timer", 58.0),
+                CardKind::Audio => ("Audio", 58.0),
+                CardKind::SysMon => ("Stats", 56.0),
+                CardKind::Links => ("Links", 56.0),
+                CardKind::Activity => ("Live", 50.0),
+                CardKind::Shelf => ("Shelf", 56.0),
             };
             if x + w > max_right {
                 break;
@@ -786,10 +930,11 @@ impl Renderer {
             let rect = RectF::new(x, y, w, 18.0);
             let active = snapshot.active_card == card;
             unsafe {
-                self.draw_button(
+                self.draw_button_with_icon(
                     ControlId::CardTab(card),
                     rect,
                     9.0,
+                    Some(VectorIcon::from(card)),
                     label,
                     active,
                     snapshot.content_opacity,
@@ -799,7 +944,7 @@ impl Renderer {
                     hits,
                 );
             }
-            x += w + 3.0;
+            x += w + 4.0;
         }
     }
 
@@ -898,7 +1043,7 @@ impl Renderer {
                     }
                 }
             }
-            Some(CardKind::Media) => {
+            Some(CardKind::Media | CardKind::Dashboard) => {
                 unsafe {
                     self.draw_compact_media(pill, snapshot, theme);
                 }
@@ -1013,19 +1158,65 @@ impl Renderer {
         snapshot: &UiSnapshot,
         theme: &ThemeConfig,
     ) {
-        let art_rect = RectF::new(pill.x + 8.0, pill.y + 5.0, 22.0, 22.0);
+        let cy = pill.y + pill.height * 0.5;
+        let art_sz = (pill.height - 8.0).clamp(20.0, 26.0);
+        let art_rect = RectF::new(pill.x + 8.0, cy - art_sz * 0.5, art_sz, art_sz);
         unsafe {
             self.draw_media_cover(art_rect, 6.0, snapshot.content_opacity.max(0.92), theme);
         }
 
+        let privacy_pad = if snapshot.privacy.camera_active || snapshot.privacy.mic_active {
+            28.0
+        } else {
+            12.0
+        };
+
+        if snapshot.playback == PlaybackState::Playing {
+            // 12 slim vertical rounded waveform bars tinted by dominant album accent centered smoothly.
+            let vis_color = self.lerped_media_accent(theme);
+            let bar_count = 12usize;
+            let bar_w = 2.6_f32;
+            let pitch = 5.4_f32;
+            let total_vis_w = (bar_count as f32 - 1.0) * pitch + bar_w;
+            let zone_left = art_rect.x + art_rect.width + 10.0;
+            let zone_right = pill.x + pill.width - privacy_pad;
+            let base_x = zone_left + ((zone_right - zone_left) - total_vis_w).max(0.0) * 0.5;
+
+            for i in 0..bar_count {
+                let b_idx = (i * VISUALIZER_BARS / bar_count).min(VISUALIZER_BARS - 1);
+                let val = snapshot.bars[b_idx];
+                let h = (3.5 + val * 15.5).min(pill.height - 8.0);
+                let x = base_x + (i as f32) * pitch;
+                let bar = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x,
+                        top: cy - h * 0.5,
+                        right: x + bar_w,
+                        bottom: cy + h * 0.5,
+                    },
+                    radiusX: 1.3,
+                    radiusY: 1.3,
+                };
+                unsafe {
+                    self.dot_brush
+                        .SetColor(&to_d2d_color(vis_color, snapshot.content_opacity.max(0.9)));
+                    self.d2d_context
+                        .FillRoundedRectangle(&bar, &self.dot_brush);
+                }
+            }
+            return;
+        }
+
         let tt = self.track_transition_t();
+        let text_left = art_rect.x + art_rect.width + 8.0;
+        let text_right = (pill.x + pill.width - privacy_pad).max(text_left + 16.0);
         if tt < 1.0 && !self.prev_title.is_empty() {
             let prev_alpha = (1.0 - tt) * snapshot.content_opacity.max(0.9);
             let pw: Vec<u16> = self.prev_title.encode_utf16().collect();
             let pr = D2D_RECT_F {
-                left: pill.x + 36.0,
+                left: text_left,
                 top: pill.y - tt * 4.0,
-                right: pill.x + pill.width - 36.0,
+                right: text_right,
                 bottom: pill.y + pill.height - tt * 4.0,
             };
             unsafe {
@@ -1048,16 +1239,11 @@ impl Renderer {
             snapshot.title.as_str()
         };
         let title_w: Vec<u16> = title.encode_utf16().collect();
-        let right_pad = if snapshot.playback == PlaybackState::Playing {
-            38.0
-        } else {
-            16.0
-        };
         let in_alpha = if tt < 1.0 { tt } else { 1.0 } * snapshot.content_opacity.max(0.9);
         let text_r = D2D_RECT_F {
-            left: pill.x + 36.0,
+            left: text_left,
             top: pill.y + (1.0 - tt) * 4.0,
-            right: pill.x + pill.width - right_pad,
+            right: text_right,
             bottom: pill.y + pill.height + (1.0 - tt) * 4.0,
         };
         unsafe {
@@ -1071,33 +1257,6 @@ impl Renderer {
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
-        }
-
-        if snapshot.playback == PlaybackState::Playing {
-            let vis_color = self.lerped_media_accent(theme);
-            let base_x = pill.x + pill.width - 32.0;
-            let cy = pill.y + pill.height * 0.5;
-            for i in 0..5 {
-                let val = snapshot.bars[i * 3].max(snapshot.bars[(i * 3 + 1).min(VISUALIZER_BARS - 1)]);
-                let h = (3.0 + val * 14.0).min(18.0);
-                let x = base_x + (i as f32) * 4.5;
-                let bar = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: x,
-                        top: cy - h * 0.5,
-                        right: x + 2.5,
-                        bottom: cy + h * 0.5,
-                    },
-                    radiusX: 1.25,
-                    radiusY: 1.25,
-                };
-                unsafe {
-                    self.dot_brush
-                        .SetColor(&to_d2d_color(vis_color, snapshot.content_opacity.max(0.88)));
-                    self.d2d_context
-                        .FillRoundedRectangle(&bar, &self.dot_brush);
-                }
-            }
         }
     }
 
@@ -1232,6 +1391,81 @@ impl Renderer {
                     );
                     self.text_brush
                         .SetColor(&to_d2d_color(theme.text, opacity * 0.7));
+                    self.d2d_context.DrawText(
+                        &sw,
+                        &self.subtitle_format,
+                        &sr,
+                        &self.text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+            TransientAlert::PrivacyBanner {
+                title,
+                app,
+                is_camera,
+                accent,
+            } => {
+                let cy = pill.y + pill.height * 0.5;
+                let ring = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: pill.x + 12.0,
+                        top: cy - 8.0,
+                        right: pill.x + 28.0,
+                        bottom: cy + 8.0,
+                    },
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                let dot = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: pill.x + 17.0,
+                        top: cy - 3.0,
+                        right: pill.x + 23.0,
+                        bottom: cy + 3.0,
+                    },
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                };
+                let sub = if !app.is_empty() {
+                    app.as_str()
+                } else if *is_camera {
+                    "Sensor Active"
+                } else {
+                    "Audio Capture Active"
+                };
+                let tw: Vec<u16> = title.encode_utf16().collect();
+                let sw: Vec<u16> = sub.encode_utf16().collect();
+                let tr = D2D_RECT_F {
+                    left: pill.x + 36.0,
+                    top: pill.y + 4.0,
+                    right: pill.x + pill.width - 14.0,
+                    bottom: pill.y + 22.0,
+                };
+                let sr = D2D_RECT_F {
+                    left: pill.x + 36.0,
+                    top: pill.y + 20.0,
+                    right: pill.x + pill.width - 14.0,
+                    bottom: pill.y + 37.0,
+                };
+                unsafe {
+                    self.dot_brush
+                        .SetColor(&to_d2d_color(*accent, opacity * 0.25));
+                    self.d2d_context.FillRoundedRectangle(&ring, &self.dot_brush);
+                    self.dot_brush.SetColor(&to_d2d_color(*accent, opacity));
+                    self.d2d_context.FillRoundedRectangle(&dot, &self.dot_brush);
+                    self.text_brush.SetColor(&to_d2d_color(theme.text, opacity));
+                    self.d2d_context.DrawText(
+                        &tw,
+                        &self.title_format,
+                        &tr,
+                        &self.text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    self.text_brush
+                        .SetColor(&to_d2d_color(theme.text_muted, opacity * 0.9));
                     self.d2d_context.DrawText(
                         &sw,
                         &self.subtitle_format,
@@ -1435,7 +1669,13 @@ impl Renderer {
         }
 
         let has_badge = snapshot.media_session_count > 1 || !snapshot.media_source_app.is_empty();
-        let badge_w = if has_badge { 70.0 } else { 0.0 };
+        let badge_w = if snapshot.media_session_count > 1 {
+            86.0
+        } else if has_badge {
+            78.0
+        } else {
+            0.0
+        };
         let text_right = if has_badge {
             pill.x + pill.width - badge_w - 20.0
         } else {
@@ -1485,12 +1725,12 @@ impl Renderer {
         let in_alpha = if tt < 1.0 { tt } else { 1.0 } * snapshot.content_opacity;
         let in_slide = (1.0 - tt) * 6.0;
         let title_str = if snapshot.title.is_empty() {
-            "LY-NOTCH"
+            "No Media Playing"
         } else {
             snapshot.title.as_str()
         };
         let artist_str = if snapshot.artist.is_empty() {
-            "No active media"
+            "Play audio in any app to control"
         } else {
             snapshot.artist.as_str()
         };
@@ -1537,72 +1777,15 @@ impl Renderer {
         let media_accent = self.lerped_media_accent(theme);
 
         // Source app badge lives in the Media card's top-right corner so it never collides with top navigation tabs.
-        if snapshot.media_session_count > 1 {
-            let label = format!(
-                "{} {}/{}",
-                if snapshot.media_source_app.is_empty() {
-                    "App"
-                } else {
-                    snapshot.media_source_app.as_str()
-                },
-                snapshot.media_session_index + 1,
-                snapshot.media_session_count
-            );
-            unsafe {
-                self.draw_button(
-                    ControlId::MediaSessionSwitch,
-                    RectF::new(pill.x + pill.width - badge_w - 14.0, content_top + 1.0, badge_w, 17.0),
-                    8.5,
-                    &label,
-                    false,
-                    snapshot.content_opacity,
-                    theme,
-                    UiAction::MediaCycleSession,
-                    false,
-                    hits,
-                );
-            }
-        } else if !snapshot.media_source_app.is_empty() {
+        if has_badge {
             let badge_rect = RectF::new(
                 pill.x + pill.width - badge_w - 14.0,
                 content_top + 1.0,
                 badge_w,
                 17.0,
             );
-            let bg = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: badge_rect.x,
-                    top: badge_rect.y,
-                    right: badge_rect.x + badge_rect.width,
-                    bottom: badge_rect.y + badge_rect.height,
-                },
-                radiusX: 8.5,
-                radiusY: 8.5,
-            };
-            let clip_r = D2D_RECT_F {
-                left: badge_rect.x + 5.0,
-                top: badge_rect.y,
-                right: badge_rect.x + badge_rect.width - 5.0,
-                bottom: badge_rect.y + badge_rect.height,
-            };
-            let app_w: Vec<u16> = snapshot.media_source_app.encode_utf16().collect();
             unsafe {
-                self.dot_brush
-                    .SetColor(&to_d2d_color(theme.surface, snapshot.content_opacity * 0.9));
-                self.d2d_context.FillRoundedRectangle(&bg, &self.dot_brush);
-                self.d2d_context
-                    .PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                self.text_brush
-                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity * 0.72));
-                self.d2d_context.DrawText(
-                    &app_w,
-                    &self.center_format,
-                    &clip_r,
-                    &self.text_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-                self.d2d_context.PopAxisAlignedClip();
+                self.draw_media_source_badge(badge_rect, snapshot, theme, hits);
             }
         }
 
@@ -1677,80 +1860,21 @@ impl Renderer {
 
         let seek_rect = RectF::new(
             seek_left,
-            pill.y + 100.0,
+            pill.y + 98.0,
             (seek_right - seek_left).max(20.0),
-            10.0,
+            14.0,
         );
-        let track_y = seek_rect.y + 3.0;
-        let seek_track = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: seek_rect.x,
-                top: track_y,
-                right: seek_rect.x + seek_rect.width,
-                bottom: track_y + 4.0,
-            },
-            radiusX: 2.0,
-            radiusY: 2.0,
-        };
-        let ratio = snapshot.media_position_ratio.clamp(0.0, 1.0);
-        let seek_fill = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: seek_rect.x,
-                top: track_y,
-                right: seek_rect.x + seek_rect.width * ratio,
-                bottom: track_y + 4.0,
-            },
-            radiusX: 2.0,
-            radiusY: 2.0,
-        };
-        let seek_active = hits.hovered == Some(ControlId::MediaSeekBar)
-            || hits.captured == Some(ControlId::MediaSeekBar);
         unsafe {
-            self.d2d_context
-                .FillRoundedRectangle(&seek_track, &self.surface_brush);
-            self.dot_brush
-                .SetColor(&to_d2d_color(media_accent, snapshot.content_opacity));
-            self.d2d_context
-                .FillRoundedRectangle(&seek_fill, &self.dot_brush);
-            if seek_active {
-                let thumb_cx = seek_rect.x + seek_rect.width * ratio;
-                let thumb_cy = track_y + 2.0;
-                let glow = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: thumb_cx - 6.0,
-                        top: thumb_cy - 6.0,
-                        right: thumb_cx + 6.0,
-                        bottom: thumb_cy + 6.0,
-                    },
-                    radiusX: 6.0,
-                    radiusY: 6.0,
-                };
-                let thumb = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: thumb_cx - 4.0,
-                        top: thumb_cy - 4.0,
-                        right: thumb_cx + 4.0,
-                        bottom: thumb_cy + 4.0,
-                    },
-                    radiusX: 4.0,
-                    radiusY: 4.0,
-                };
-                self.dot_brush
-                    .SetColor(&to_d2d_color(media_accent, snapshot.content_opacity * 0.35));
-                self.d2d_context.FillRoundedRectangle(&glow, &self.dot_brush);
-                self.dot_brush
-                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
-                self.d2d_context.FillRoundedRectangle(&thumb, &self.dot_brush);
-            }
+            self.draw_media_playbar(
+                seek_rect,
+                snapshot.media_position_ratio,
+                snapshot.seek_bar_hover_t,
+                media_accent,
+                snapshot.content_opacity,
+                theme,
+                hits,
+            );
         }
-        hits.push(HitRegion {
-            id: ControlId::MediaSeekBar,
-            rect: seek_rect,
-            cursor: CursorKind::Pointer,
-            action: UiAction::MediaSeekRatio(snapshot.media_position_ratio),
-            draggable: false,
-            slider: true,
-        });
 
         let btn_y = pill.y + 70.0;
         let right_edge = pill.x + pill.width - 14.0;
@@ -2390,19 +2514,29 @@ impl Renderer {
                 );
             }
         } else {
+            let count = snapshot.audio_devices.len().min(3);
+            let gap = 8.0;
+            let total_w = (pill.width - 32.0 - gap * (count.saturating_sub(1) as f32)).max(60.0);
+            let chip_w = total_w / (count.max(1) as f32);
             for (idx, dev) in snapshot.audio_devices.iter().take(3).enumerate() {
-                let cleaned = format_audio_device_name(&dev.name);
-                let label = if dev.is_bluetooth {
-                    format!("• {cleaned}")
+                let label = format_audio_device_name(&dev.name);
+                let icon = if dev.is_bluetooth {
+                    VectorIcon::Headphones
                 } else {
-                    cleaned
+                    VectorIcon::Speaker
                 };
-                let rect = RectF::new(pill.x + 16.0 + (idx as f32) * 116.0, row_y, 108.0, 22.0);
+                let rect = RectF::new(
+                    pill.x + 16.0 + (idx as f32) * (chip_w + gap),
+                    row_y,
+                    chip_w,
+                    22.0,
+                );
                 unsafe {
-                    self.draw_button(
+                    self.draw_button_with_icon(
                         ControlId::AudioDevice(idx),
                         rect,
                         7.0,
+                        Some(icon),
                         &label,
                         dev.is_default,
                         snapshot.content_opacity,
@@ -2601,12 +2735,13 @@ impl Renderer {
             }
         }
 
-        let card_w = 172.0;
-        let card_h = 25.0;
+        let gap = 10.0;
+        let card_w = ((pill.width - 28.0 - gap) * 0.5).floor().max(120.0);
+        let card_h = 28.0;
         let left_x = pill.x + 14.0;
-        let right_x = pill.x + 194.0;
+        let right_x = left_x + card_w + gap;
         let row0_y = pill.y + 57.0;
-        let row1_y = pill.y + 86.0;
+        let row1_y = pill.y + 90.0;
 
         for (idx, item) in snapshot.shelf.items.iter().take(4).enumerate() {
             let col = idx % 2;
@@ -2654,18 +2789,53 @@ impl Renderer {
                     .FillRoundedRectangle(&card_bg, &self.dot_brush);
             }
 
+            let file_icon_bmp = item
+                .file_path
+                .as_ref()
+                .and_then(|p| self.icon_cache.get(&format!("file:{}", p.to_string_lossy())))
+                .and_then(|opt| opt.as_ref());
+
             let text_left = if let Some((_, thumb)) =
                 self.shelf_thumbs.iter().find(|(id, _)| *id == item.id)
             {
                 unsafe {
                     self.draw_rounded_bitmap(
                         thumb,
-                        RectF::new(x + 4.0, y + 3.0, 19.0, 19.0),
+                        RectF::new(x + 4.0, y + 3.0, 22.0, 22.0),
+                        5.0,
+                        snapshot.content_opacity,
+                    );
+                }
+                x + 30.0
+            } else if let Some(bmp) = file_icon_bmp {
+                unsafe {
+                    self.draw_rounded_bitmap(
+                        bmp,
+                        RectF::new(x + 5.0, y + 4.0, 20.0, 20.0),
                         4.0,
                         snapshot.content_opacity,
                     );
                 }
-                x + 28.0
+                x + 29.0
+            } else if matches!(item.kind_tag, "LINK" | "TEXT" | "FILE") {
+                let ico = if item.kind_tag == "LINK" {
+                    VectorIcon::Globe
+                } else {
+                    VectorIcon::Document
+                };
+                unsafe {
+                    self.text_brush
+                        .SetColor(&to_d2d_color(badge_col, snapshot.content_opacity));
+                    draw_vector_icon(
+                        &self.d2d_context,
+                        &self.text_brush,
+                        ico,
+                        x + 15.0,
+                        y + card_h * 0.5,
+                        13.0,
+                    );
+                }
+                x + 27.0
             } else {
                 let badge = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
@@ -2762,12 +2932,13 @@ impl Renderer {
         theme: &ThemeConfig,
     ) {
         let s = &snapshot.sysmon.latest;
-        let card_w = 172.0;
-        let card_h = 35.0;
+        let gap = 10.0;
+        let card_w = ((pill.width - 28.0 - gap) * 0.5).floor().max(120.0);
+        let card_h = ((pill.height - 46.0 - gap) * 0.5).clamp(44.0, 104.0);
         let left_x = pill.x + 14.0;
-        let right_x = pill.x + 194.0;
+        let right_x = left_x + card_w + gap;
         let row0_y = pill.y + 34.0;
-        let row1_y = pill.y + 75.0;
+        let row1_y = row0_y + card_h + gap;
 
         let cpu_val = format!("{:.0}%", s.cpu_pct);
         let mem_val = if s.mem_total_gb > 0.1 {
@@ -2785,6 +2956,7 @@ impl Renderer {
         unsafe {
             self.draw_sparkline_card(
                 RectF::new(left_x, row0_y, card_w, card_h),
+                VectorIcon::Cpu,
                 "CPU",
                 &cpu_val,
                 &snapshot.sysmon.cpu_hist,
@@ -2796,6 +2968,7 @@ impl Renderer {
             );
             self.draw_sparkline_card(
                 RectF::new(right_x, row0_y, card_w, card_h),
+                VectorIcon::Memory,
                 "MEM",
                 &mem_val,
                 &snapshot.sysmon.mem_hist,
@@ -2807,6 +2980,7 @@ impl Renderer {
             );
             self.draw_sparkline_card(
                 RectF::new(left_x, row1_y, card_w, card_h),
+                VectorIcon::Disk,
                 "DISK",
                 &disk_val,
                 &snapshot.sysmon.disk_mb_s_hist,
@@ -2818,6 +2992,7 @@ impl Renderer {
             );
             self.draw_sparkline_card(
                 RectF::new(right_x, row1_y, card_w, card_h),
+                VectorIcon::Network,
                 "NET",
                 &net_val,
                 &snapshot.sysmon.net_kbps_hist,
@@ -2830,9 +3005,11 @@ impl Renderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_sparkline_card(
         &self,
         rect: RectF,
+        icon: VectorIcon,
         title: &str,
         value: &str,
         history: &[f32],
@@ -2853,13 +3030,13 @@ impl Renderer {
             radiusY: 8.0,
         };
         let label_r = D2D_RECT_F {
-            left: rect.x + 8.0,
+            left: rect.x + 22.0,
             top: rect.y + 3.0,
-            right: rect.x + 56.0,
+            right: rect.x + 62.0,
             bottom: rect.y + 18.0,
         };
         let val_r = D2D_RECT_F {
-            left: rect.x + 54.0,
+            left: rect.x + 62.0,
             top: rect.y + 3.0,
             right: rect.x + rect.width - 8.0,
             bottom: rect.y + 18.0,
@@ -2875,6 +3052,14 @@ impl Renderer {
 
             self.text_brush
                 .SetColor(&to_d2d_color(accent, opacity));
+            draw_vector_icon(
+                &self.d2d_context,
+                &self.text_brush,
+                icon,
+                rect.x + 13.0,
+                rect.y + 10.5,
+                11.0,
+            );
             self.d2d_context.DrawText(
                 &title_w,
                 &self.subtitle_format,
@@ -2899,10 +3084,11 @@ impl Renderer {
         if history.len() >= 4 {
             let graph_x = rect.x + 8.0;
             let graph_w = (rect.width - 16.0).max(8.0);
-            let graph_bottom = rect.y + rect.height - 4.0;
-            let graph_h = 12.5;
+            let graph_bottom = rect.y + rect.height - 14.0;
+            let graph_h = (rect.height - 34.0).clamp(16.0, 58.0);
             let graph_top = graph_bottom - graph_h;
-            let step_dx = graph_w / 59.0;
+            let intervals = (history.len().saturating_sub(2)).max(1) as f32;
+            let step_dx = graph_w / intervals;
             let shift_x = sub_t.clamp(0.0, 1.0) * step_dx;
 
             let pts: Vec<(f32, f32)> = history
@@ -3014,6 +3200,36 @@ impl Renderer {
                 }
 
                 self.d2d_context.PopAxisAlignedClip();
+
+                let axis_top = rect.y + rect.height - 13.0;
+                let axis_bot = rect.y + rect.height - 1.0;
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text_muted, opacity * 0.72));
+                for (lbl, lx, rx) in [
+                    ("30s", graph_x, graph_x + 30.0),
+                    (
+                        "15s",
+                        graph_x + graph_w * 0.5 - 15.0,
+                        graph_x + graph_w * 0.5 + 15.0,
+                    ),
+                    ("now", graph_x + graph_w - 30.0, graph_x + graph_w),
+                ] {
+                    let lw: Vec<u16> = lbl.encode_utf16().collect();
+                    let ar = D2D_RECT_F {
+                        left: lx,
+                        top: axis_top,
+                        right: rx,
+                        bottom: axis_bot,
+                    };
+                    self.d2d_context.DrawText(
+                        &lw,
+                        &self.small_center_format,
+                        &ar,
+                        &self.text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
             }
         }
     }
@@ -3087,12 +3303,13 @@ impl Renderer {
             return;
         }
 
-        let card_w = 172.0;
-        let card_h = 25.0;
+        let gap = 10.0;
+        let card_w = ((pill.width - 28.0 - gap) * 0.5).floor().max(120.0);
+        let card_h = 28.0;
         let left_x = pill.x + 14.0;
-        let right_x = pill.x + 194.0;
+        let right_x = left_x + card_w + gap;
         let row0_y = pill.y + 57.0;
-        let row1_y = pill.y + 86.0;
+        let row1_y = pill.y + 90.0;
 
         for (idx, link) in snapshot.links.iter().take(4).enumerate() {
             let col = idx % 2;
@@ -3130,16 +3347,6 @@ impl Renderer {
                 radiusX: 7.0,
                 radiusY: 7.0,
             };
-            let dot = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: x + 7.0,
-                    top: y + card_h * 0.5 - 3.5,
-                    right: x + 14.0,
-                    bottom: y + card_h * 0.5 + 3.5,
-                },
-                radiusX: 3.5,
-                radiusY: 3.5,
-            };
 
             let tag = short_browser_tag(&link.browser_name);
             let domain = domain_subtitle(&link.url);
@@ -3155,7 +3362,7 @@ impl Renderer {
                 theme.text
             };
             let tr = D2D_RECT_F {
-                left: x + 18.0,
+                left: x + 28.0,
                 top: y,
                 right: x + card_w - 22.0,
                 bottom: y + card_h,
@@ -3167,9 +3374,25 @@ impl Renderer {
                 self.d2d_context
                     .FillRoundedRectangle(&card_bg, &self.dot_brush);
 
-                self.dot_brush
-                    .SetColor(&to_d2d_color(accent, snapshot.content_opacity));
-                self.d2d_context.FillRoundedRectangle(&dot, &self.dot_brush);
+                if let Some(Some(bmp)) = self.icon_cache.get(&format!("exe:{}", link.browser_exe)) {
+                    self.draw_rounded_bitmap(
+                        bmp,
+                        RectF::new(x + 7.0, y + card_h * 0.5 - 8.5, 17.0, 17.0),
+                        4.0,
+                        snapshot.content_opacity,
+                    );
+                } else {
+                    self.text_brush
+                        .SetColor(&to_d2d_color(accent, snapshot.content_opacity));
+                    draw_vector_icon(
+                        &self.d2d_context,
+                        &self.text_brush,
+                        VectorIcon::Globe,
+                        x + 15.0,
+                        y + card_h * 0.5,
+                        13.0,
+                    );
+                }
 
                 self.text_brush
                     .SetColor(&to_d2d_color(text_color, snapshot.content_opacity));
@@ -3334,6 +3557,32 @@ fn decode_wic_bitmap_and_accent(
     }
 }
 
+fn create_d2d_bitmap_from_bgra(
+    ctx: &ID2D1DeviceContext,
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+) -> Option<ID2D1Bitmap1> {
+    if width == 0 || height == 0 || bgra.len() < (width * height * 4) as usize {
+        return None;
+    }
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+        colorContext: ManuallyDrop::new(None),
+    };
+    let size = D2D_SIZE_U { width, height };
+    unsafe {
+        ctx.CreateBitmap(size, Some(bgra.as_ptr() as *const _), width * 4, &props)
+            .ok()
+    }
+}
+
 pub fn extract_dominant_accent(bgra_pixels: &[u8]) -> Option<RgbaColor> {
     if bgra_pixels.len() < 4 {
         return None;
@@ -3475,8 +3724,18 @@ impl Renderer {
             };
             unsafe {
                 self.dot_brush
-                    .SetColor(&to_d2d_color(theme.surface, opacity));
+                    .SetColor(&to_d2d_color(theme.card_surface, opacity));
                 self.d2d_context.FillRoundedRectangle(&rr, &self.dot_brush);
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text_muted, opacity * 0.78));
+                draw_vector_icon(
+                    &self.d2d_context,
+                    &self.text_brush,
+                    VectorIcon::MusicNote,
+                    rect.x + rect.width * 0.5,
+                    rect.y + rect.height * 0.5,
+                    (rect.width * 0.44).clamp(10.0, 24.0),
+                );
                 self.dot_brush.SetColor(&D2D1_COLOR_F {
                     r: 1.0,
                     g: 1.0,
@@ -3743,6 +4002,1191 @@ impl Renderer {
             self.dot_brush.SetColor(&to_d2d_color(color, opacity));
             self.d2d_context
                 .DrawRoundedRectangle(&front, &self.dot_brush, 1.4, None);
+        }
+    }
+
+    unsafe fn draw_media_source_badge(
+        &self,
+        badge_rect: RectF,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+        hits: &mut HitRegistry,
+    ) {
+        let (src_label, src_color) = short_source_badge(&snapshot.media_source_app);
+        let cached_bmp = self
+            .icon_cache
+            .get(&format!("media:{}", snapshot.media_source_app))
+            .and_then(|opt| opt.as_ref());
+
+        if snapshot.media_session_count > 1 {
+            let label = format!(
+                "{src_label} {}/{}",
+                snapshot.media_session_index + 1,
+                snapshot.media_session_count
+            );
+            unsafe {
+                self.draw_button_with_icon(
+                    ControlId::MediaSessionSwitch,
+                    badge_rect,
+                    8.5,
+                    cached_bmp.is_none().then_some(VectorIcon::MusicNote),
+                    &label,
+                    false,
+                    snapshot.content_opacity,
+                    theme,
+                    UiAction::MediaCycleSession,
+                    false,
+                    hits,
+                );
+                if let Some(bmp) = cached_bmp {
+                    self.draw_rounded_bitmap(
+                        bmp,
+                        RectF::new(badge_rect.x + 4.0, badge_rect.y + 3.0, 11.0, 11.0),
+                        3.0,
+                        snapshot.content_opacity,
+                    );
+                }
+            }
+        } else {
+            let bg = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: badge_rect.x,
+                    top: badge_rect.y,
+                    right: badge_rect.x + badge_rect.width,
+                    bottom: badge_rect.y + badge_rect.height,
+                },
+                radiusX: 8.5,
+                radiusY: 8.5,
+            };
+            let clip_r = D2D_RECT_F {
+                left: badge_rect.x + 17.0,
+                top: badge_rect.y,
+                right: (badge_rect.x + badge_rect.width - 4.0).max(badge_rect.x + 18.0),
+                bottom: badge_rect.y + badge_rect.height,
+            };
+            let sw: Vec<u16> = src_label.encode_utf16().collect();
+            unsafe {
+                self.dot_brush
+                    .SetColor(&to_d2d_color(src_color, snapshot.content_opacity * 0.22));
+                self.d2d_context.FillRoundedRectangle(&bg, &self.dot_brush);
+                if let Some(bmp) = cached_bmp {
+                    self.draw_rounded_bitmap(
+                        bmp,
+                        RectF::new(badge_rect.x + 4.0, badge_rect.y + 3.0, 11.0, 11.0),
+                        3.0,
+                        snapshot.content_opacity,
+                    );
+                } else {
+                    self.text_brush
+                        .SetColor(&to_d2d_color(src_color, snapshot.content_opacity));
+                    draw_vector_icon(
+                        &self.d2d_context,
+                        &self.text_brush,
+                        VectorIcon::MusicNote,
+                        badge_rect.x + 10.0,
+                        badge_rect.y + badge_rect.height * 0.5,
+                        9.0,
+                    );
+                }
+                self.d2d_context
+                    .PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                self.text_brush
+                    .SetColor(&to_d2d_color(src_color, snapshot.content_opacity));
+                self.d2d_context.DrawText(
+                    &sw,
+                    &self.small_center_format,
+                    &clip_r,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                self.d2d_context.PopAxisAlignedClip();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_media_playbar(
+        &self,
+        seek_rect: RectF,
+        position_ratio: f32,
+        hover_t: f32,
+        accent: RgbaColor,
+        opacity: f32,
+        theme: &ThemeConfig,
+        hits: &mut HitRegistry,
+    ) {
+        let seek_active = hits.hovered == Some(ControlId::MediaSeekBar)
+            || hits.captured == Some(ControlId::MediaSeekBar);
+        let t = if seek_active {
+            hover_t.max(0.85)
+        } else {
+            hover_t
+        }
+        .clamp(0.0, 1.0);
+        let track_h = lerp(3.5, 6.0, t);
+        let track_cy = seek_rect.y + seek_rect.height * 0.5;
+        let track_top = track_cy - track_h * 0.5;
+        let track_rad = track_h * 0.5;
+
+        let seek_track = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: seek_rect.x,
+                top: track_top,
+                right: seek_rect.x + seek_rect.width,
+                bottom: track_top + track_h,
+            },
+            radiusX: track_rad,
+            radiusY: track_rad,
+        };
+        let ratio = position_ratio.clamp(0.0, 1.0);
+        let fill_w = (seek_rect.width * ratio).max(if ratio > 0.005 { track_h } else { 0.0 });
+        let seek_fill = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: seek_rect.x,
+                top: track_top,
+                right: seek_rect.x + fill_w,
+                bottom: track_top + track_h,
+            },
+            radiusX: track_rad,
+            radiusY: track_rad,
+        };
+
+        unsafe {
+            self.dot_brush
+                .SetColor(&to_d2d_color(theme.surface, opacity * 0.95));
+            self.d2d_context
+                .FillRoundedRectangle(&seek_track, &self.dot_brush);
+            if fill_w > 0.5 {
+                self.dot_brush.SetColor(&to_d2d_color(accent, opacity));
+                self.d2d_context
+                    .FillRoundedRectangle(&seek_fill, &self.dot_brush);
+            }
+            if t > 0.05 {
+                let thumb_cx = seek_rect.x + seek_rect.width * ratio;
+                let glow_r = lerp(4.0, 8.5, t);
+                let thumb_r = lerp(2.5, 5.0, t);
+                let glow = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: thumb_cx - glow_r,
+                        top: track_cy - glow_r,
+                        right: thumb_cx + glow_r,
+                        bottom: track_cy + glow_r,
+                    },
+                    radiusX: glow_r,
+                    radiusY: glow_r,
+                };
+                let thumb = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: thumb_cx - thumb_r,
+                        top: track_cy - thumb_r,
+                        right: thumb_cx + thumb_r,
+                        bottom: track_cy + thumb_r,
+                    },
+                    radiusX: thumb_r,
+                    radiusY: thumb_r,
+                };
+                self.dot_brush
+                    .SetColor(&to_d2d_color(accent, opacity * 0.36 * t));
+                self.d2d_context.FillRoundedRectangle(&glow, &self.dot_brush);
+                self.dot_brush
+                    .SetColor(&to_d2d_color(theme.text, opacity * t));
+                self.d2d_context.FillRoundedRectangle(&thumb, &self.dot_brush);
+            }
+        }
+        hits.push(HitRegion {
+            id: ControlId::MediaSeekBar,
+            rect: seek_rect,
+            cursor: CursorKind::Pointer,
+            action: UiAction::MediaSeekRatio(ratio),
+            draggable: false,
+            slider: true,
+        });
+    }
+
+    unsafe fn draw_bento_card_shell(&self, rect: RectF, opacity: f32, theme: &ThemeConfig) {
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: rect.x,
+                top: rect.y,
+                right: rect.x + rect.width,
+                bottom: rect.y + rect.height,
+            },
+            radiusX: 14.0,
+            radiusY: 14.0,
+        };
+        unsafe {
+            self.dot_brush
+                .SetColor(&to_d2d_color(theme.card_surface, opacity * 0.98));
+            self.d2d_context.FillRoundedRectangle(&rr, &self.dot_brush);
+            self.dot_brush
+                .SetColor(&to_d2d_color(theme.border, opacity));
+            self.d2d_context
+                .DrawRoundedRectangle(&rr, &self.dot_brush, 1.0, None);
+        }
+    }
+
+    unsafe fn draw_expanded_dashboard(
+        &self,
+        pill: PillRect,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+        hits: &mut HitRegistry,
+    ) {
+        let grid = compute_bento_layout(pill, 34.0);
+        unsafe {
+            self.draw_bento_card_shell(grid.top_left, snapshot.content_opacity, theme);
+            self.draw_bento_card_shell(grid.top_right, snapshot.content_opacity, theme);
+            self.draw_bento_card_shell(grid.bottom_left, snapshot.content_opacity, theme);
+            self.draw_bento_card_shell(grid.bottom_right, snapshot.content_opacity, theme);
+
+            self.draw_dashboard_media_card(grid.top_left, snapshot, theme, hits);
+            self.draw_dashboard_quick_card(grid.top_right, snapshot, theme, hits);
+            self.draw_dashboard_calendar_card(grid.bottom_left, snapshot, theme, hits);
+            self.draw_dashboard_weather_card(grid.bottom_right, snapshot, theme, hits);
+        }
+    }
+
+    unsafe fn draw_dashboard_media_card(
+        &self,
+        card: RectF,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+        hits: &mut HitRegistry,
+    ) {
+        let media_accent = self.lerped_media_accent(theme);
+        let art_sz = 58.0;
+        let art_rect = RectF::new(card.x + 12.0, card.y + 12.0, art_sz, art_sz);
+
+        // Ambient soft cover tint halo behind rounded album cover
+        let halo = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: art_rect.x - 4.0,
+                top: art_rect.y - 3.0,
+                right: art_rect.x + art_rect.width + 4.0,
+                bottom: art_rect.y + art_rect.height + 5.0,
+            },
+            radiusX: 16.0,
+            radiusY: 16.0,
+        };
+        unsafe {
+            self.dot_brush
+                .SetColor(&to_d2d_color(media_accent, snapshot.content_opacity * 0.18));
+            self.d2d_context.FillRoundedRectangle(&halo, &self.dot_brush);
+        }
+
+        let tt = self.track_transition_t();
+        if tt < 1.0 {
+            let out_scale = 1.0 - tt * 0.08;
+            let in_scale = 0.92 + tt * 0.08;
+            if let Some(ref prev_bmp) = self.prev_bitmap {
+                unsafe {
+                    self.draw_rounded_bitmap(
+                        prev_bmp,
+                        scale_rect_centered(art_rect, out_scale),
+                        12.0 * out_scale,
+                        (1.0 - tt) * snapshot.content_opacity,
+                    );
+                }
+            }
+            unsafe {
+                self.draw_media_cover(
+                    scale_rect_centered(art_rect, in_scale),
+                    12.0 * in_scale,
+                    tt * snapshot.content_opacity,
+                    theme,
+                );
+            }
+        } else {
+            unsafe {
+                self.draw_media_cover(art_rect, 12.0, snapshot.content_opacity, theme);
+            }
+        }
+
+        let badge_w = if snapshot.media_session_count > 1 {
+            84.0
+        } else {
+            68.0
+        };
+        let badge_rect = RectF::new(
+            card.x + card.width - badge_w - 10.0,
+            card.y + 10.0,
+            badge_w,
+            17.0,
+        );
+        let text_left = art_rect.x + art_sz + 10.0;
+        let text_right = (badge_rect.x - 6.0).max(text_left + 24.0);
+
+        unsafe {
+            self.draw_media_source_badge(badge_rect, snapshot, theme, hits);
+        }
+
+        if tt < 1.0 && !self.prev_title.is_empty() {
+            let out_alpha = (1.0 - tt) * snapshot.content_opacity;
+            let slide = -tt * 5.0;
+            let pw: Vec<u16> = self.prev_title.encode_utf16().collect();
+            let aw: Vec<u16> = self.prev_artist.encode_utf16().collect();
+            let tr = D2D_RECT_F {
+                left: text_left,
+                top: card.y + 10.0 + slide,
+                right: text_right,
+                bottom: card.y + 28.0 + slide,
+            };
+            let ar = D2D_RECT_F {
+                left: text_left,
+                top: card.y + 28.0 + slide,
+                right: text_right,
+                bottom: card.y + 44.0 + slide,
+            };
+            unsafe {
+                self.text_brush.SetColor(&to_d2d_color(theme.text, out_alpha));
+                self.d2d_context.DrawText(
+                    &pw,
+                    &self.title_format,
+                    &tr,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text_muted, out_alpha));
+                self.d2d_context.DrawText(
+                    &aw,
+                    &self.subtitle_format,
+                    &ar,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        let in_alpha = if tt < 1.0 { tt } else { 1.0 } * snapshot.content_opacity;
+        let in_slide = (1.0 - tt) * 5.0;
+        let title_str = if snapshot.title.is_empty() {
+            "No Media Playing"
+        } else {
+            snapshot.title.as_str()
+        };
+        let artist_str = if snapshot.artist.is_empty() {
+            "Play audio in any app to control"
+        } else {
+            snapshot.artist.as_str()
+        };
+        let title_w: Vec<u16> = title_str.encode_utf16().collect();
+        let artist_w: Vec<u16> = artist_str.encode_utf16().collect();
+        let tr = D2D_RECT_F {
+            left: text_left,
+            top: card.y + 10.0 + in_slide,
+            right: text_right,
+            bottom: card.y + 28.0 + in_slide,
+        };
+        let ar = D2D_RECT_F {
+            left: text_left,
+            top: card.y + 28.0 + in_slide,
+            right: text_right,
+            bottom: card.y + 44.0 + in_slide,
+        };
+        unsafe {
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, in_alpha));
+            self.d2d_context.DrawText(
+                &title_w,
+                &self.title_format,
+                &tr,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text_muted, in_alpha));
+            self.d2d_context.DrawText(
+                &artist_w,
+                &self.subtitle_format,
+                &ar,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        let ctrl_cx = text_left + (card.x + card.width - 12.0 - text_left) * 0.5;
+        let ctrl_y = card.y + 48.0;
+        let play_glyph = if snapshot.playback == PlaybackState::Playing {
+            TransportGlyph::Pause
+        } else {
+            TransportGlyph::Play
+        };
+        unsafe {
+            self.draw_media_transport_button(
+                ControlId::MediaPrev,
+                RectF::new(ctrl_cx - 46.0, ctrl_y, 26.0, 22.0),
+                TransportGlyph::Previous,
+                false,
+                media_accent,
+                snapshot.content_opacity,
+                theme,
+                UiAction::MediaPrev,
+                hits,
+            );
+            self.draw_media_transport_button(
+                ControlId::MediaPlayPause,
+                RectF::new(ctrl_cx - 14.0, ctrl_y - 1.0, 28.0, 24.0),
+                play_glyph,
+                true,
+                media_accent,
+                snapshot.content_opacity,
+                theme,
+                UiAction::MediaPlayPause,
+                hits,
+            );
+            self.draw_media_transport_button(
+                ControlId::MediaNext,
+                RectF::new(ctrl_cx + 20.0, ctrl_y, 26.0, 22.0),
+                TransportGlyph::Next,
+                false,
+                media_accent,
+                snapshot.content_opacity,
+                theme,
+                UiAction::MediaNext,
+                hits,
+            );
+        }
+
+        let has_duration = !snapshot.media_duration_text.is_empty();
+        let seek_y = card.y + card.height - 22.0;
+        let seek_left = if has_duration {
+            card.x + 48.0
+        } else {
+            card.x + 12.0
+        };
+        let seek_right = if has_duration {
+            card.x + card.width - 48.0
+        } else {
+            card.x + card.width - 12.0
+        };
+        if has_duration {
+            let ew: Vec<u16> = snapshot.media_elapsed_text.encode_utf16().collect();
+            let dw: Vec<u16> = snapshot.media_duration_text.encode_utf16().collect();
+            let er = D2D_RECT_F {
+                left: card.x + 10.0,
+                top: seek_y,
+                right: seek_left - 4.0,
+                bottom: seek_y + 14.0,
+            };
+            let dr = D2D_RECT_F {
+                left: seek_right + 4.0,
+                top: seek_y,
+                right: card.x + card.width - 10.0,
+                bottom: seek_y + 14.0,
+            };
+            unsafe {
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text_muted, snapshot.content_opacity));
+                self.d2d_context.DrawText(
+                    &ew,
+                    &self.small_center_format,
+                    &er,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                self.d2d_context.DrawText(
+                    &dw,
+                    &self.small_center_format,
+                    &dr,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+        let seek_rect = RectF::new(seek_left, seek_y, (seek_right - seek_left).max(20.0), 14.0);
+        unsafe {
+            self.draw_media_playbar(
+                seek_rect,
+                snapshot.media_position_ratio,
+                snapshot.seek_bar_hover_t,
+                media_accent,
+                snapshot.content_opacity,
+                theme,
+                hits,
+            );
+        }
+    }
+
+    unsafe fn draw_dashboard_quick_card(
+        &self,
+        card: RectF,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+        hits: &mut HitRegistry,
+    ) {
+        let hw: Vec<u16> = "Quick Shelf & Links".encode_utf16().collect();
+        let hr = D2D_RECT_F {
+            left: card.x + 12.0,
+            top: card.y + 8.0,
+            right: card.x + card.width - 62.0,
+            bottom: card.y + 24.0,
+        };
+        unsafe {
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+            self.d2d_context.DrawText(
+                &hw,
+                &self.title_format,
+                &hr,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.draw_button(
+                ControlId::QuickShelfHeader,
+                RectF::new(card.x + card.width - 56.0, card.y + 8.0, 46.0, 17.0),
+                8.0,
+                "Open",
+                false,
+                snapshot.content_opacity,
+                theme,
+                UiAction::SelectCard(CardKind::Shelf),
+                false,
+                hits,
+            );
+        }
+
+        let shelf_n = snapshot.shelf.items.len();
+        let link_n = snapshot.links.len();
+        if shelf_n == 0 && link_n == 0 {
+            let ew: Vec<u16> = "Copy, drop files, or add browser links"
+                .encode_utf16()
+                .collect();
+            let er = D2D_RECT_F {
+                left: card.x + 12.0,
+                top: card.y + 42.0,
+                right: card.x + card.width - 12.0,
+                bottom: card.y + card.height - 16.0,
+            };
+            unsafe {
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text_muted, snapshot.content_opacity));
+                self.d2d_context.DrawText(
+                    &ew,
+                    &self.subtitle_format,
+                    &er,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            return;
+        }
+
+        let gap = 7.0;
+        let tile_w = ((card.width - 24.0 - gap) * 0.5).floor();
+        let tile_h = ((card.height - 38.0 - gap) * 0.5).clamp(28.0, 38.0);
+        let top_y = card.y + 30.0;
+
+        enum QuickSlot<'a> {
+            Shelf(usize, &'a ShelfItemPreview),
+            Link(usize, &'a crate::core::config::LinkShortcutConfig),
+        }
+        let mut slots: Vec<QuickSlot> = Vec::with_capacity(4);
+        for (i, s) in snapshot.shelf.items.iter().take(2).enumerate() {
+            slots.push(QuickSlot::Shelf(i, s));
+        }
+        for (i, l) in snapshot.links.iter().enumerate() {
+            if slots.len() >= 4 {
+                break;
+            }
+            slots.push(QuickSlot::Link(i, l));
+        }
+        for (i, s) in snapshot.shelf.items.iter().skip(2).enumerate() {
+            if slots.len() >= 4 {
+                break;
+            }
+            slots.push(QuickSlot::Shelf(i + 2, s));
+        }
+
+        enum QuickGlyph<'a> {
+            Bitmap(&'a ID2D1Bitmap1, f32, f32),
+            Vector(VectorIcon, RgbaColor),
+        }
+
+        for (slot_idx, slot) in slots.into_iter().take(4).enumerate() {
+            let col = slot_idx % 2;
+            let row = slot_idx / 2;
+            let tx = card.x + 12.0 + (col as f32) * (tile_w + gap);
+            let ty = top_y + (row as f32) * (tile_h + gap);
+            let rect = RectF::new(tx, ty, tile_w, tile_h);
+
+            let (id, action, draggable, glyph, label, sub) = match slot {
+                QuickSlot::Shelf(idx, item) => {
+                    let flashed = snapshot.shelf.copied_flash_id == Some(item.id);
+                    let badge_col = shelf_badge_color(item.kind_tag);
+                    let glyph = if let Some((_, thumb)) =
+                        self.shelf_thumbs.iter().find(|(sid, _)| *sid == item.id)
+                    {
+                        QuickGlyph::Bitmap(thumb, 24.0, 6.0)
+                    } else if let Some(Some(bmp)) = item
+                        .file_path
+                        .as_ref()
+                        .and_then(|p| self.icon_cache.get(&format!("file:{}", p.to_string_lossy())))
+                    {
+                        QuickGlyph::Bitmap(bmp, 20.0, 5.0)
+                    } else if item.kind_tag == "LINK" {
+                        QuickGlyph::Vector(VectorIcon::Globe, badge_col)
+                    } else {
+                        QuickGlyph::Vector(VectorIcon::Document, badge_col)
+                    };
+                    (
+                        ControlId::QuickShelfTile(idx),
+                        UiAction::ShelfRecallItem(idx),
+                        item.is_file,
+                        glyph,
+                        if flashed {
+                            "Copied!".to_string()
+                        } else {
+                            item.title.clone()
+                        },
+                        if item.subtitle.is_empty() {
+                            item.kind_tag.to_string()
+                        } else {
+                            item.subtitle.clone()
+                        },
+                    )
+                }
+                QuickSlot::Link(idx, link) => {
+                    let accent = browser_accent_color(&link.browser_name, &link.accent, theme.accent);
+                    let glyph = if let Some(Some(bmp)) =
+                        self.icon_cache.get(&format!("exe:{}", link.browser_exe))
+                    {
+                        QuickGlyph::Bitmap(bmp, 20.0, 5.0)
+                    } else {
+                        QuickGlyph::Vector(VectorIcon::Globe, accent)
+                    };
+                    (
+                        ControlId::QuickLinkTile(idx),
+                        UiAction::OpenLink(idx),
+                        false,
+                        glyph,
+                        if link.label.is_empty() {
+                            domain_subtitle(&link.url)
+                        } else {
+                            link.label.clone()
+                        },
+                        short_browser_tag(&link.browser_name).to_string(),
+                    )
+                }
+            };
+
+            let hovered = hits.hovered == Some(id);
+            let pressed = hits.pressed == Some(id);
+            let bg = if pressed {
+                theme.accent
+            } else if hovered {
+                RgbaColor {
+                    r: (theme.surface.r + 0.12).min(1.0),
+                    g: (theme.surface.g + 0.12).min(1.0),
+                    b: (theme.surface.b + 0.14).min(1.0),
+                    a: theme.surface.a,
+                }
+            } else {
+                theme.surface
+            };
+            let bg_rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: rect.x,
+                    top: rect.y,
+                    right: rect.x + rect.width,
+                    bottom: rect.y + rect.height,
+                },
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            let tc = if pressed {
+                theme.background
+            } else {
+                theme.text
+            };
+            let lw: Vec<u16> = label.encode_utf16().collect();
+            let sw: Vec<u16> = sub.encode_utf16().collect();
+            let lr = D2D_RECT_F {
+                left: rect.x + 36.0,
+                top: rect.y + 2.0,
+                right: rect.x + rect.width - 6.0,
+                bottom: rect.y + 18.0,
+            };
+            let sr = D2D_RECT_F {
+                left: rect.x + 36.0,
+                top: rect.y + 16.0,
+                right: rect.x + rect.width - 6.0,
+                bottom: rect.y + rect.height - 2.0,
+            };
+            unsafe {
+                self.dot_brush
+                    .SetColor(&to_d2d_color(bg, snapshot.content_opacity * 0.95));
+                self.d2d_context.FillRoundedRectangle(&bg_rr, &self.dot_brush);
+                match glyph {
+                    QuickGlyph::Bitmap(bmp, sz, rad) => {
+                        let gx = rect.x + 6.0 + (24.0 - sz) * 0.5;
+                        let gy = rect.y + (rect.height - sz) * 0.5;
+                        self.draw_rounded_bitmap(
+                            bmp,
+                            RectF::new(gx, gy, sz, sz),
+                            rad,
+                            snapshot.content_opacity,
+                        );
+                    }
+                    QuickGlyph::Vector(ico, col) => {
+                        let icon_col = if pressed { theme.background } else { col };
+                        self.text_brush
+                            .SetColor(&to_d2d_color(icon_col, snapshot.content_opacity));
+                        draw_vector_icon(
+                            &self.d2d_context,
+                            &self.text_brush,
+                            ico,
+                            rect.x + 18.0,
+                            rect.y + rect.height * 0.5,
+                            15.0,
+                        );
+                    }
+                }
+                self.d2d_context
+                    .PushAxisAlignedClip(&bg_rr.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                self.text_brush
+                    .SetColor(&to_d2d_color(tc, snapshot.content_opacity));
+                self.d2d_context.DrawText(
+                    &lw,
+                    &self.subtitle_format,
+                    &lr,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text_muted, snapshot.content_opacity));
+                self.d2d_context.DrawText(
+                    &sw,
+                    &self.subtitle_format,
+                    &sr,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+                self.d2d_context.PopAxisAlignedClip();
+            }
+            hits.push(HitRegion {
+                id,
+                rect,
+                cursor: CursorKind::Pointer,
+                action,
+                draggable,
+                slider: false,
+            });
+        }
+    }
+
+    unsafe fn draw_dashboard_calendar_card(
+        &self,
+        card: RectF,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+        hits: &mut HitRegistry,
+    ) {
+        let month_label = snapshot.calendar_view.month_label();
+        let mw: Vec<u16> = month_label.encode_utf16().collect();
+        let mr = D2D_RECT_F {
+            left: card.x + 12.0,
+            top: card.y + 7.0,
+            right: card.x + card.width - 54.0,
+            bottom: card.y + 24.0,
+        };
+        unsafe {
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+            self.d2d_context.DrawText(
+                &mw,
+                &self.title_format,
+                &mr,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.draw_button(
+                ControlId::CalendarPrev,
+                RectF::new(card.x + card.width - 50.0, card.y + 7.0, 18.0, 17.0),
+                6.0,
+                "<",
+                false,
+                snapshot.content_opacity,
+                theme,
+                UiAction::CalendarPrevMonth,
+                false,
+                hits,
+            );
+            self.draw_button(
+                ControlId::CalendarNext,
+                RectF::new(card.x + card.width - 28.0, card.y + 7.0, 18.0, 17.0),
+                6.0,
+                ">",
+                false,
+                snapshot.content_opacity,
+                theme,
+                UiAction::CalendarNextMonth,
+                false,
+                hits,
+            );
+        }
+
+        let grid_x = card.x + 10.0;
+        let col_w = (card.width - 20.0) / 7.0;
+        let wk_y = card.y + 26.0;
+        let weekdays = ["M", "T", "W", "T", "F", "S", "S"];
+        for (i, w_lbl) in weekdays.iter().enumerate() {
+            let ww: Vec<u16> = w_lbl.encode_utf16().collect();
+            let wr = D2D_RECT_F {
+                left: grid_x + (i as f32) * col_w,
+                top: wk_y,
+                right: grid_x + ((i + 1) as f32) * col_w,
+                bottom: wk_y + 12.0,
+            };
+            unsafe {
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text_muted, snapshot.content_opacity * 0.8));
+                self.d2d_context.DrawText(
+                    &ww,
+                    &self.small_center_format,
+                    &wr,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+
+        let cells = build_month_cells(snapshot.calendar_view, snapshot.calendar_today);
+        let rows = (cells.len() / 7).max(5) as f32;
+        let body_top = card.y + 39.0;
+        let row_h = ((card.y + card.height - 6.0 - body_top) / rows).clamp(11.0, 16.0);
+        for (idx, cell) in cells.iter().enumerate() {
+            let col = (idx % 7) as f32;
+            let row = (idx / 7) as f32;
+            let cx = grid_x + col * col_w + col_w * 0.5;
+            let cy = body_top + row * row_h + row_h * 0.5;
+
+            if cell.is_today {
+                let rad = (row_h * 0.46).min(7.5);
+                let circ = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - rad,
+                        top: cy - rad,
+                        right: cx + rad,
+                        bottom: cy + rad,
+                    },
+                    radiusX: rad,
+                    radiusY: rad,
+                };
+                unsafe {
+                    self.dot_brush
+                        .SetColor(&to_d2d_color(theme.accent, snapshot.content_opacity));
+                    self.d2d_context.FillRoundedRectangle(&circ, &self.dot_brush);
+                }
+            }
+
+            let num = format!("{}", cell.day);
+            let nw: Vec<u16> = num.encode_utf16().collect();
+            let nr = D2D_RECT_F {
+                left: grid_x + col * col_w,
+                top: body_top + row * row_h,
+                right: grid_x + (col + 1.0) * col_w,
+                bottom: body_top + (row + 1.0) * row_h,
+            };
+            let tc = if cell.is_today {
+                theme.background
+            } else if cell.is_current_month {
+                theme.text
+            } else {
+                theme.text_muted
+            };
+            let alpha = if cell.is_today {
+                snapshot.content_opacity
+            } else if cell.is_current_month {
+                snapshot.content_opacity * 0.9
+            } else {
+                snapshot.content_opacity * 0.3
+            };
+            unsafe {
+                self.text_brush.SetColor(&to_d2d_color(tc, alpha));
+                self.d2d_context.DrawText(
+                    &nw,
+                    &self.small_center_format,
+                    &nr,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    }
+
+    unsafe fn draw_dashboard_weather_card(
+        &self,
+        card: RectF,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+        hits: &mut HitRegistry,
+    ) {
+        let cw: Vec<u16> = snapshot.weather.city.encode_utf16().collect();
+        let cr = D2D_RECT_F {
+            left: card.x + 12.0,
+            top: card.y + 8.0,
+            right: card.x + card.width - 38.0,
+            bottom: card.y + 24.0,
+        };
+        unsafe {
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+            self.d2d_context.DrawText(
+                &cw,
+                &self.title_format,
+                &cr,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.draw_button(
+                ControlId::WeatherRefresh,
+                RectF::new(card.x + card.width - 30.0, card.y + 8.0, 20.0, 17.0),
+                6.0,
+                "↻",
+                false,
+                snapshot.content_opacity,
+                theme,
+                UiAction::WeatherRefresh,
+                false,
+                hits,
+            );
+        }
+
+        unsafe {
+            self.draw_weather_vector_icon(
+                snapshot.weather.icon,
+                card.x + 34.0,
+                card.y + 52.0,
+                snapshot.content_opacity,
+                theme,
+            );
+        }
+        let temp_w: Vec<u16> = snapshot.weather.temp_display.encode_utf16().collect();
+        let cond_w: Vec<u16> = snapshot.weather.condition.encode_utf16().collect();
+        let tr = D2D_RECT_F {
+            left: card.x + 62.0,
+            top: card.y + 30.0,
+            right: card.x + card.width - 12.0,
+            bottom: card.y + 60.0,
+        };
+        let cond_r = D2D_RECT_F {
+            left: card.x + 62.0,
+            top: card.y + 58.0,
+            right: card.x + card.width - 12.0,
+            bottom: card.y + 76.0,
+        };
+        unsafe {
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+            self.d2d_context.DrawText(
+                &temp_w,
+                &self.large_format,
+                &tr,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text_muted, snapshot.content_opacity));
+            self.d2d_context.DrawText(
+                &cond_w,
+                &self.subtitle_format,
+                &cond_r,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+
+        let status_label = match snapshot.dashboard_status_mode % 3 {
+            1 => format!(
+                "Timer · {}{}",
+                snapshot.timer.formatted,
+                if snapshot.timer.status == TimerStatus::Running {
+                    " ●"
+                } else {
+                    ""
+                }
+            ),
+            2 => {
+                if snapshot.volume_muted {
+                    "Audio · Muted".to_string()
+                } else {
+                    format!("Audio · {}%", (snapshot.volume_level * 100.0).round() as u32)
+                }
+            }
+            _ => {
+                if snapshot.battery.known {
+                    format!(
+                        "Battery · {}%{}",
+                        snapshot.battery.percent,
+                        if snapshot.battery.charging { " ⚡" } else { "" }
+                    )
+                } else {
+                    format!("Timer · {}", snapshot.timer.formatted)
+                }
+            }
+        };
+        let status_icon = match snapshot.dashboard_status_mode % 3 {
+            1 => VectorIcon::Timer,
+            2 => VectorIcon::Speaker,
+            _ => {
+                if snapshot.battery.known {
+                    VectorIcon::Battery
+                } else {
+                    VectorIcon::Timer
+                }
+            }
+        };
+        unsafe {
+            self.draw_button_with_icon(
+                ControlId::DashboardStatusCycle,
+                RectF::new(
+                    card.x + 12.0,
+                    card.y + card.height - 28.0,
+                    card.width - 24.0,
+                    20.0,
+                ),
+                8.0,
+                Some(status_icon),
+                &status_label,
+                false,
+                snapshot.content_opacity,
+                theme,
+                UiAction::DashboardCycleStatus,
+                false,
+                hits,
+            );
+        }
+    }
+
+    unsafe fn draw_weather_vector_icon(
+        &self,
+        icon: WeatherIcon,
+        cx: f32,
+        cy: f32,
+        opacity: f32,
+        theme: &ThemeConfig,
+    ) {
+        let sun_col = RgbaColor::from_rgb_u8(0xFA, 0xCC, 0x15);
+        let cloud_col = RgbaColor::from_rgb_u8(0xCB, 0xD5, 0xE1);
+        let rain_col = RgbaColor::from_rgb_u8(0x38, 0xBD, 0xF8);
+        let storm_col = RgbaColor::from_rgb_u8(0xF5, 0x9E, 0x0B);
+
+        match icon {
+            WeatherIcon::Sun => {
+                let sun = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 10.0,
+                        top: cy - 10.0,
+                        right: cx + 10.0,
+                        bottom: cy + 10.0,
+                    },
+                    radiusX: 10.0,
+                    radiusY: 10.0,
+                };
+                unsafe {
+                    self.dot_brush.SetColor(&to_d2d_color(sun_col, opacity));
+                    self.d2d_context.FillRoundedRectangle(&sun, &self.dot_brush);
+                }
+            }
+            WeatherIcon::PartlyCloudy => {
+                let sun = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 12.0,
+                        top: cy - 13.0,
+                        right: cx + 2.0,
+                        bottom: cy + 1.0,
+                    },
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                };
+                let cloud = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 8.0,
+                        top: cy - 4.0,
+                        right: cx + 14.0,
+                        bottom: cy + 10.0,
+                    },
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                };
+                unsafe {
+                    self.dot_brush.SetColor(&to_d2d_color(sun_col, opacity));
+                    self.d2d_context.FillRoundedRectangle(&sun, &self.dot_brush);
+                    self.dot_brush.SetColor(&to_d2d_color(cloud_col, opacity));
+                    self.d2d_context.FillRoundedRectangle(&cloud, &self.dot_brush);
+                }
+            }
+            WeatherIcon::Cloudy | WeatherIcon::Fog => {
+                let c1 = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 12.0,
+                        top: cy - 7.0,
+                        right: cx + 12.0,
+                        bottom: cy + 8.0,
+                    },
+                    radiusX: 7.5,
+                    radiusY: 7.5,
+                };
+                unsafe {
+                    self.dot_brush.SetColor(&to_d2d_color(cloud_col, opacity));
+                    self.d2d_context.FillRoundedRectangle(&c1, &self.dot_brush);
+                }
+            }
+            WeatherIcon::Rain | WeatherIcon::Snow | WeatherIcon::Storm => {
+                let cloud = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - 12.0,
+                        top: cy - 11.0,
+                        right: cx + 12.0,
+                        bottom: cy + 3.0,
+                    },
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                };
+                let drop_col = match icon {
+                    WeatherIcon::Storm => storm_col,
+                    WeatherIcon::Snow => theme.text,
+                    _ => rain_col,
+                };
+                unsafe {
+                    self.dot_brush.SetColor(&to_d2d_color(cloud_col, opacity));
+                    self.d2d_context.FillRoundedRectangle(&cloud, &self.dot_brush);
+                    self.dot_brush.SetColor(&to_d2d_color(drop_col, opacity));
+                    for dx in [-6.0_f32, 0.0, 6.0] {
+                        self.d2d_context.DrawLine(
+                            D2D_POINT_2F {
+                                x: cx + dx,
+                                y: cy + 6.0,
+                            },
+                            D2D_POINT_2F {
+                                x: cx + dx - 2.0,
+                                y: cy + 12.0,
+                            },
+                            &self.dot_brush,
+                            1.8,
+                            None,
+                        );
+                    }
+                }
+            }
         }
     }
 }
