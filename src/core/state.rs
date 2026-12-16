@@ -4,7 +4,7 @@ use std::time::Instant;
 use crate::core::activities::{
     ActivityQueue, ActivityStatus, LiveActivityPayload, ScriptOutputPayload,
 };
-use crate::core::config::{parse_hex_color, NotchConfig};
+use crate::core::config::{parse_hex_color, LinkShortcutConfig, NotchConfig};
 use crate::core::events::{
     AudioOutputDevice, CardKind, MediaControlAction, MediaTrack, NotificationPill, PlatformCommand,
     PlatformEvent, PlaybackState, UiAction,
@@ -253,6 +253,9 @@ pub struct UiSnapshot {
     pub timer: TimerSnapshot,
     pub shelf: ShelfSnapshot,
     pub sysmon: SysMonSnapshot,
+    pub sysmon_disk_ceil: f32,
+    pub sysmon_net_ceil: f32,
+    pub links: Vec<LinkShortcutConfig>,
 }
 
 impl Default for UiSnapshot {
@@ -301,6 +304,9 @@ impl Default for UiSnapshot {
             },
             shelf: ShelfSnapshot::default(),
             sysmon: SysMonSnapshot::default(),
+            sysmon_disk_ceil: 5.0,
+            sysmon_net_ceil: 128.0,
+            links: Vec::new(),
         }
     }
 }
@@ -387,6 +393,9 @@ impl NotchCore {
         }
         if self.config.modules.system_monitor {
             cards.push(CardKind::SysMon);
+        }
+        if self.config.modules.links {
+            cards.push(CardKind::Links);
         }
         if self.config.modules.ipc && !self.activities.is_empty() {
             cards.push(CardKind::Activity);
@@ -514,6 +523,12 @@ impl NotchCore {
                 progress: Some((self.sysmon.latest.cpu_pct / 100.0).clamp(0.0, 1.0)),
                 accent: self.theme.accent,
             },
+            CardKind::Links => SecondaryBubbleSnapshot {
+                kind: CardKind::Links,
+                glyph: "L".to_string(),
+                progress: None,
+                accent: self.theme.accent,
+            },
         };
         Some(snap)
     }
@@ -592,6 +607,7 @@ impl NotchCore {
                 CardKind::Shelf => (180.0, 34.0, 17.0, 1.0),
                 CardKind::Audio => (180.0, 34.0, 17.0, 1.0),
                 CardKind::SysMon => (180.0, 34.0, 17.0, 1.0),
+                CardKind::Links => (180.0, 34.0, 17.0, 1.0),
             };
 
             if secondary.is_some() {
@@ -664,8 +680,25 @@ impl NotchCore {
             && self.resolved_card() == CardKind::SysMon
     }
 
-    pub fn apply_sysmon_sample(&mut self, sample: SysMonSample) {
-        self.sysmon.push_sample(sample);
+    pub fn apply_sysmon_sample(&mut self, sample: SysMonSample, now: Instant) {
+        self.sysmon.push_sample(sample, now);
+    }
+
+    pub fn apply_link_saved(&mut self, mut link: LinkShortcutConfig) {
+        if link.id.trim().is_empty() {
+            let slug: String = link
+                .label
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect();
+            link.id = format!("{}-{}", slug.trim_matches('-'), self.config.links.len() + 1);
+        }
+        if let Some(existing) = self.config.links.iter_mut().find(|l| l.id == link.id) {
+            *existing = link;
+        } else {
+            self.config.links.push(link);
+        }
     }
 
     pub fn apply_fullscreen(&mut self, fullscreen: bool) -> StateEffects {
@@ -911,6 +944,25 @@ impl NotchCore {
             }
             UiAction::MicMuteToggle => {
                 cmds.push(PlatformCommand::ToggleMicMute);
+            }
+            UiAction::OpenLink(idx) => {
+                if let Some(link) = self.config.links.get(idx).cloned() {
+                    if self.config.general.auto_collapse_on_link_open {
+                        self.hovered = false;
+                    }
+                    cmds.push(PlatformCommand::LaunchLink(link));
+                    cmds.push(PlatformCommand::RenderNow);
+                }
+            }
+            UiAction::DeleteLink(idx) => {
+                if idx < self.config.links.len() {
+                    self.config.links.remove(idx);
+                    cmds.push(PlatformCommand::SaveConfigLinks);
+                    cmds.push(PlatformCommand::RenderNow);
+                }
+            }
+            UiAction::OpenAddLinkDialog => {
+                cmds.push(PlatformCommand::OpenAddLinkDialog);
             }
         }
         cmds

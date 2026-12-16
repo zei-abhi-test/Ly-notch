@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use crate::core::activities::{LiveActivityPayload, ScriptOutputPayload};
+use crate::core::config::LinkShortcutConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackState {
@@ -30,6 +31,7 @@ pub enum CardKind {
     Timer,
     Audio,
     SysMon,
+    Links,
     Activity,
     Shelf,
 }
@@ -68,6 +70,9 @@ pub enum UiAction {
     VolumeMuteToggle,
     SelectAudioDevice(usize),
     MicMuteToggle,
+    OpenLink(usize),
+    DeleteLink(usize),
+    OpenAddLinkDialog,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +89,9 @@ pub enum PlatformCommand {
     ToggleRenderMute,
     SetDefaultAudioDevice(String),
     ToggleMicMute,
+    LaunchLink(LinkShortcutConfig),
+    SaveConfigLinks,
+    OpenAddLinkDialog,
     DismissNotification(u32),
     ActivateNotification {
         id: u32,
@@ -171,6 +179,7 @@ pub enum PlatformEvent {
     },
     TimerTick,
     SysMonTick,
+    LinkSaved(LinkShortcutConfig),
     TrayToggleTimerRequested,
     ShelfDragState(bool),
     FilesDropped(Vec<PathBuf>),

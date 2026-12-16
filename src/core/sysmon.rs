@@ -1,4 +1,6 @@
-pub const SYSMON_HISTORY_LEN: usize = 24;
+use std::time::Instant;
+
+pub const SYSMON_HISTORY_LEN: usize = 61;
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SysMonSample {
@@ -16,8 +18,9 @@ pub struct SysMonSnapshot {
     pub latest: SysMonSample,
     pub cpu_hist: [f32; SYSMON_HISTORY_LEN],
     pub mem_hist: [f32; SYSMON_HISTORY_LEN],
-    pub disk_hist: [f32; SYSMON_HISTORY_LEN],
-    pub net_hist: [f32; SYSMON_HISTORY_LEN],
+    pub disk_mb_s_hist: [f32; SYSMON_HISTORY_LEN],
+    pub net_kbps_hist: [f32; SYSMON_HISTORY_LEN],
+    pub sub_t: f32,
 }
 
 impl Default for SysMonSnapshot {
@@ -26,44 +29,63 @@ impl Default for SysMonSnapshot {
             latest: SysMonSample::default(),
             cpu_hist: [0.0; SYSMON_HISTORY_LEN],
             mem_hist: [0.0; SYSMON_HISTORY_LEN],
-            disk_hist: [0.0; SYSMON_HISTORY_LEN],
-            net_hist: [0.0; SYSMON_HISTORY_LEN],
+            disk_mb_s_hist: [0.0; SYSMON_HISTORY_LEN],
+            net_kbps_hist: [0.0; SYSMON_HISTORY_LEN],
+            sub_t: 0.0,
         }
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SysMonState {
     pub latest: SysMonSample,
     pub cpu_hist: [f32; SYSMON_HISTORY_LEN],
     pub mem_hist: [f32; SYSMON_HISTORY_LEN],
-    pub disk_hist: [f32; SYSMON_HISTORY_LEN],
-    pub net_hist: [f32; SYSMON_HISTORY_LEN],
+    pub disk_mb_s_hist: [f32; SYSMON_HISTORY_LEN],
+    pub net_kbps_hist: [f32; SYSMON_HISTORY_LEN],
+    pub last_sample_at: Option<Instant>,
+}
+
+impl Default for SysMonState {
+    fn default() -> Self {
+        Self {
+            latest: SysMonSample::default(),
+            cpu_hist: [0.0; SYSMON_HISTORY_LEN],
+            mem_hist: [0.0; SYSMON_HISTORY_LEN],
+            disk_mb_s_hist: [0.0; SYSMON_HISTORY_LEN],
+            net_kbps_hist: [0.0; SYSMON_HISTORY_LEN],
+            last_sample_at: None,
+        }
+    }
 }
 
 impl SysMonState {
-    pub fn push_sample(&mut self, sample: SysMonSample) {
+    pub fn push_sample(&mut self, sample: SysMonSample, now: Instant) {
         self.latest = sample;
+        self.last_sample_at = Some(now);
         shift_push(&mut self.cpu_hist, (sample.cpu_pct / 100.0).clamp(0.0, 1.0));
         shift_push(&mut self.mem_hist, (sample.mem_pct / 100.0).clamp(0.0, 1.0));
-        // Log-compress Disk MB/s (up to ~100 MB/s full scale) & Net KB/s (up to ~10 MB/s).
-        let disk_norm = (sample.disk_pct / 100.0)
-            .max((1.0 + sample.disk_mb_s.max(0.0)).ln() / (1.0 + 100.0_f32).ln())
-            .clamp(0.0, 1.0);
-        shift_push(&mut self.disk_hist, disk_norm);
-
-        let net_norm = ((1.0 + sample.net_kbps.max(0.0)).ln() / (1.0 + 10_000.0_f32).ln())
-            .clamp(0.0, 1.0);
-        shift_push(&mut self.net_hist, net_norm);
+        let disk_val = if sample.disk_mb_s > 0.0 {
+            sample.disk_mb_s.max(0.0)
+        } else {
+            (sample.disk_pct / 100.0).max(0.0)
+        };
+        shift_push(&mut self.disk_mb_s_hist, disk_val);
+        shift_push(&mut self.net_kbps_hist, sample.net_kbps.max(0.0));
     }
 
-    pub fn snapshot(&self) -> SysMonSnapshot {
+    pub fn snapshot(&self, now: Instant) -> SysMonSnapshot {
+        let sub_t = self
+            .last_sample_at
+            .map(|t| (now.saturating_duration_since(t).as_secs_f32() / 1.0).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
         SysMonSnapshot {
             latest: self.latest,
             cpu_hist: self.cpu_hist,
             mem_hist: self.mem_hist,
-            disk_hist: self.disk_hist,
-            net_hist: self.net_hist,
+            disk_mb_s_hist: self.disk_mb_s_hist,
+            net_kbps_hist: self.net_kbps_hist,
+            sub_t,
         }
     }
 
@@ -91,22 +113,30 @@ pub fn format_rate_kbps(kbps: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
-    fn sysmon_ring_buffer_shifts_and_normalizes() {
+    fn sysmon_61_ring_buffer_shifts_and_tracks_sub_t() {
+        let t0 = Instant::now();
         let mut state = SysMonState::default();
-        state.push_sample(SysMonSample {
-            cpu_pct: 50.0,
-            mem_pct: 75.0,
-            mem_used_gb: 12.0,
-            mem_total_gb: 16.0,
-            disk_pct: 20.0,
-            disk_mb_s: 15.0,
-            net_kbps: 2048.0,
-        });
-        assert!((state.cpu_hist[SYSMON_HISTORY_LEN - 1] - 0.5).abs() < 1e-4);
-        assert!((state.mem_hist[SYSMON_HISTORY_LEN - 1] - 0.75).abs() < 1e-4);
-        assert!(state.net_hist[SYSMON_HISTORY_LEN - 1] > 0.7);
+        state.push_sample(
+            SysMonSample {
+                cpu_pct: 50.0,
+                mem_pct: 75.0,
+                mem_used_gb: 12.0,
+                mem_total_gb: 16.0,
+                disk_pct: 20.0,
+                disk_mb_s: 15.0,
+                net_kbps: 2048.0,
+            },
+            t0,
+        );
+        let snap = state.snapshot(t0 + Duration::from_millis(450));
+        assert!((snap.cpu_hist[SYSMON_HISTORY_LEN - 1] - 0.5).abs() < 1e-4);
+        assert!((snap.mem_hist[SYSMON_HISTORY_LEN - 1] - 0.75).abs() < 1e-4);
+        assert!((snap.disk_mb_s_hist[SYSMON_HISTORY_LEN - 1] - 15.0).abs() < 1e-4);
+        assert!((snap.net_kbps_hist[SYSMON_HISTORY_LEN - 1] - 2048.0).abs() < 1e-4);
+        assert!((snap.sub_t - 0.45).abs() < 0.01);
         assert_eq!(format_rate_kbps(2048.0), "2.0M/s");
         assert_eq!(format_rate_kbps(420.0), "420K/s");
     }
