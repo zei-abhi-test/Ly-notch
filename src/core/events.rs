@@ -97,6 +97,7 @@ pub struct AudioOutputDevice {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AudioSessionInfo {
     pub pid: u32,
+    pub pids: Vec<u32>,
     pub session_id: String,
     pub name: String,
     pub exe_path: String,
@@ -176,10 +177,10 @@ pub enum PlatformCommand {
     SaveConfigLinks,
     OpenAddTodoDialog,
     SaveTodosDisk,
-    SetAppVolume { pid: u32, level: f32 },
-    ToggleAppMute(u32),
+    SetAppVolume { pids: Vec<u32>, level: f32 },
+    ToggleAppMute(Vec<u32>),
     SetAppAudioRoute {
-        pid: u32,
+        pids: Vec<u32>,
         device_id: Option<String>,
     },
     RefreshAudioSessions,
@@ -285,6 +286,7 @@ pub enum PlatformEvent {
         due_label: String,
     },
     TrayToggleTimerRequested,
+    TrayToggleCaptureExclusion,
     TrayEnableNotificationsRequested,
     ShelfDragState(bool),
     FilesDropped(Vec<PathBuf>),

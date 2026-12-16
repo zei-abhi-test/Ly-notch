@@ -1,17 +1,21 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
 
-use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, S_OK, WPARAM};
 use windows::Win32::Media::Audio::{
     eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive,
     AudioSessionStateInactive, IAudioSessionControl, IAudioSessionControl2, IAudioSessionEvents,
     IAudioSessionEvents_Impl, IAudioSessionManager2, IAudioSessionNotification,
     IAudioSessionNotification_Impl, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
     DEVICE_STATE_ACTIVE,
+};
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -21,7 +25,9 @@ use windows::Win32::System::Threading::{
     CreateEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects,
     INFINITE, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::System::WinRT::{RoGetActivationFactory, RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::System::WinRT::{
+    RoGetActivationFactory, RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL};
 use windows::core::{implement, w, GUID, HRESULT, HSTRING, IUnknown, Interface, PCWSTR, PWSTR};
@@ -36,9 +42,9 @@ const E_RENDER_FLOW: u32 = 0;
 
 enum MixerCommand {
     Refresh,
-    SetAppVolume { pid: u32, level: f32 },
-    ToggleAppMute { pid: u32 },
-    SetAppRoute { pid: u32, device_id: Option<String> },
+    SetAppVolume { pids: Vec<u32>, level: f32 },
+    ToggleAppMute { pids: Vec<u32> },
+    SetAppRoute { pids: Vec<u32>, device_id: Option<String> },
 }
 
 #[implement(IAudioSessionNotification)]
@@ -150,16 +156,16 @@ impl AudioMixerManager {
         self.send_cmd(MixerCommand::Refresh);
     }
 
-    pub fn set_app_volume(&self, pid: u32, level: f32) {
-        self.send_cmd(MixerCommand::SetAppVolume { pid, level });
+    pub fn set_app_volume(&self, pids: Vec<u32>, level: f32) {
+        self.send_cmd(MixerCommand::SetAppVolume { pids, level });
     }
 
-    pub fn toggle_app_mute(&self, pid: u32) {
-        self.send_cmd(MixerCommand::ToggleAppMute { pid });
+    pub fn toggle_app_mute(&self, pids: Vec<u32>) {
+        self.send_cmd(MixerCommand::ToggleAppMute { pids });
     }
 
-    pub fn set_app_route(&self, pid: u32, device_id: Option<String>) {
-        self.send_cmd(MixerCommand::SetAppRoute { pid, device_id });
+    pub fn set_app_route(&self, pids: Vec<u32>, device_id: Option<String>) {
+        self.send_cmd(MixerCommand::SetAppRoute { pids, device_id });
     }
 
     fn send_cmd(&self, cmd: MixerCommand) {
@@ -220,8 +226,7 @@ impl AudioPolicyClient {
     fn acquire() -> Option<Self> {
         let class_name = HSTRING::from("Windows.Media.Internal.AudioPolicyConfig");
         for iid in [IID_AUDIO_POLICY_WIN11, IID_AUDIO_POLICY_WIN10] {
-            let unknown: IUnknown =
-                unsafe { RoGetActivationFactory(&class_name) }.ok()?;
+            let unknown: IUnknown = unsafe { RoGetActivationFactory(&class_name) }.ok()?;
             let mut target_ptr: *mut c_void = std::ptr::null_mut();
             let hr = unsafe { unknown.query(&iid, &mut target_ptr) };
             if hr.is_ok() && !target_ptr.is_null() {
@@ -259,7 +264,13 @@ impl AudioPolicyClient {
             let fn_ptr: SetFn = std::mem::transmute(*self.vtable().add(25));
             let hr1 = fn_ptr(self.raw, pid, E_RENDER_FLOW, eConsole.0 as u32, raw_hstr);
             let hr2 = fn_ptr(self.raw, pid, E_RENDER_FLOW, eMultimedia.0 as u32, raw_hstr);
-            let _ = fn_ptr(self.raw, pid, E_RENDER_FLOW, eCommunications.0 as u32, raw_hstr);
+            let _ = fn_ptr(
+                self.raw,
+                pid,
+                E_RENDER_FLOW,
+                eCommunications.0 as u32,
+                raw_hstr,
+            );
             drop(hstr);
             hr1.is_ok() && hr2.is_ok()
         }
@@ -369,9 +380,9 @@ fn mixer_worker(
                 MixerCommand::Refresh => {
                     need_refresh = true;
                 }
-                MixerCommand::SetAppVolume { pid, level } => {
+                MixerCommand::SetAppVolume { pids, level } => {
                     let clamped = level.clamp(0.0, 1.0);
-                    for ent in entries.iter().filter(|e| e.pid == pid) {
+                    for ent in entries.iter().filter(|e| pids.contains(&e.pid)) {
                         unsafe {
                             if clamped > 0.01 && ent.muted {
                                 let _ = ent.simple_vol.SetMute(false, std::ptr::null());
@@ -381,10 +392,14 @@ fn mixer_worker(
                     }
                     need_refresh = true;
                 }
-                MixerCommand::ToggleAppMute { pid } => {
-                    if let Some(first) = entries.iter().find(|e| e.pid == pid) {
+                MixerCommand::ToggleAppMute { pids } => {
+                    if let Some(first) = entries
+                        .iter()
+                        .filter(|e| pids.contains(&e.pid))
+                        .max_by_key(|e| e.active)
+                    {
                         let next_muted = !first.muted;
-                        for ent in entries.iter().filter(|e| e.pid == pid) {
+                        for ent in entries.iter().filter(|e| pids.contains(&e.pid)) {
                             unsafe {
                                 let _ = ent.simple_vol.SetMute(next_muted, std::ptr::null());
                             }
@@ -392,12 +407,14 @@ fn mixer_worker(
                     }
                     need_refresh = true;
                 }
-                MixerCommand::SetAppRoute { pid, device_id } => {
+                MixerCommand::SetAppRoute { pids, device_id } => {
                     if let Some(ref pol) = policy {
-                        if !pol.set_persisted_endpoint(pid, device_id.as_deref()) {
-                            eprintln!(
-                                "ly-notch: failed setting persisted audio route for pid {pid}"
-                            );
+                        for pid in pids {
+                            if pid != 0 && !pol.set_persisted_endpoint(pid, device_id.as_deref()) {
+                                eprintln!(
+                                    "ly-notch: failed setting persisted audio route for pid {pid}"
+                                );
+                            }
                         }
                     }
                     need_refresh = true;
@@ -449,6 +466,69 @@ fn mixer_worker(
     }
 }
 
+pub fn group_audio_sessions(
+    rows: Vec<(u32, String, String, String, bool, f32, bool, bool, Option<String>)>,
+) -> Vec<AudioSessionInfo> {
+    let mut by_key: HashMap<String, (bool, AudioSessionInfo)> = HashMap::new();
+    for (pid, session_id, name, exe_path, is_sys, volume, muted, active, routed) in rows {
+        let key = if is_sys {
+            "__system_sounds__".to_string()
+        } else if !exe_path.is_empty() {
+            exe_path.to_ascii_lowercase()
+        } else {
+            format!("name:{}", name.to_ascii_lowercase())
+        };
+
+        if let Some((existing_active, existing)) = by_key.get_mut(&key) {
+            if !existing.pids.contains(&pid) {
+                existing.pids.push(pid);
+            }
+            if active && !*existing_active {
+                *existing_active = true;
+                existing.pid = pid;
+                existing.volume = volume;
+                existing.muted = muted;
+                if routed.is_some() {
+                    existing.routed_device_id = routed;
+                }
+            } else if existing.routed_device_id.is_none() && routed.is_some() {
+                existing.routed_device_id = routed;
+            }
+        } else {
+            by_key.insert(
+                key,
+                (
+                    active,
+                    AudioSessionInfo {
+                        pid,
+                        pids: vec![pid],
+                        session_id,
+                        name,
+                        exe_path,
+                        volume,
+                        muted,
+                        is_system_sounds: is_sys,
+                        routed_device_id: routed,
+                    },
+                ),
+            );
+        }
+    }
+
+    let mut list: Vec<AudioSessionInfo> = by_key
+        .into_values()
+        .filter(|(active, info)| !info.is_system_sounds || *active)
+        .map(|(_, info)| info)
+        .collect();
+    list.sort_by(|a, b| {
+        a.is_system_sounds
+            .cmp(&b.is_system_sounds)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    list
+}
+
 fn emit_if_changed(
     entries: &[SessionEntry],
     policy: Option<&AudioPolicyClient>,
@@ -456,43 +536,27 @@ fn emit_if_changed(
     event_tx: &Sender<PlatformEvent>,
     hwnd: HWND,
 ) {
-    let mut by_pid: HashMap<u32, AudioSessionInfo> = HashMap::new();
+    let mut rows = Vec::with_capacity(entries.len());
     for ent in entries {
-        if let Some(existing) = by_pid.get_mut(&ent.pid) {
-            if ent.active {
-                existing.volume = ent.volume;
-                existing.muted = ent.muted;
-            }
-            continue;
-        }
-        let routed_device_id = if !ent.is_system_sounds && ent.pid != 0 {
+        let routed = if !ent.is_system_sounds && ent.pid != 0 {
             policy.and_then(|p| p.get_persisted_endpoint(ent.pid))
         } else {
             None
         };
-        by_pid.insert(
+        rows.push((
             ent.pid,
-            AudioSessionInfo {
-                pid: ent.pid,
-                session_id: ent.session_id.clone(),
-                name: ent.name.clone(),
-                exe_path: ent.exe_path.clone(),
-                volume: ent.volume,
-                muted: ent.muted,
-                is_system_sounds: ent.is_system_sounds,
-                routed_device_id,
-            },
-        );
+            ent.session_id.clone(),
+            ent.name.clone(),
+            ent.exe_path.clone(),
+            ent.is_system_sounds,
+            ent.volume,
+            ent.muted,
+            ent.active,
+            routed,
+        ));
     }
 
-    let mut list: Vec<AudioSessionInfo> = by_pid.into_values().collect();
-    list.sort_by(|a, b| {
-        a.is_system_sounds
-            .cmp(&b.is_system_sounds)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
-            .then_with(|| a.pid.cmp(&b.pid))
-    });
-
+    let list = group_audio_sessions(rows);
     if *last != list {
         *last = list.clone();
         let _ = event_tx.send(PlatformEvent::AudioSessionsUpdated(list));
@@ -559,6 +623,7 @@ fn collect_sessions(
                 reg_events.push((ctrl.clone(), ev));
             }
             let state = unsafe { ctrl.GetState() }.unwrap_or(AudioSessionStateInactive);
+            // Skip AudioSessionStateExpired cleanly.
             if state != AudioSessionStateActive && state != AudioSessionStateInactive {
                 continue;
             }
@@ -568,11 +633,11 @@ fn collect_sessions(
             let Ok(simple_vol) = ctrl.cast::<ISimpleAudioVolume>() else {
                 continue;
             };
-            let is_sys = unsafe { ctrl2.IsSystemSoundsSession() }.is_ok();
             let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
-            if pid == 0 && !is_sys {
-                continue;
-            }
+            // Strict S_OK check: in windows-rs, S_FALSE (1) returns .is_ok() == true for normal apps.
+            let sys_hr = unsafe { ctrl2.IsSystemSoundsSession() };
+            let is_sys = sys_hr == S_OK || pid == 0;
+
             let session_id = unsafe {
                 ctrl2
                     .GetSessionIdentifier()
@@ -584,7 +649,21 @@ fn collect_sessions(
                     })
                     .unwrap_or_default()
             };
-            let volume = unsafe { simple_vol.GetMasterVolume() }.unwrap_or(1.0).clamp(0.0, 1.0);
+            let session_disp = unsafe {
+                ctrl2
+                    .GetDisplayName()
+                    .ok()
+                    .map(|pw| {
+                        let s = pw.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(pw.as_ptr().cast()));
+                        s
+                    })
+                    .filter(|s| !s.trim().is_empty() && !s.trim_start().starts_with('@'))
+            };
+
+            let volume = unsafe { simple_vol.GetMasterVolume() }
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
             let muted = unsafe { simple_vol.GetMute() }
                 .map(|b| b.as_bool())
                 .unwrap_or(false);
@@ -592,7 +671,8 @@ fn collect_sessions(
             let (name, exe_path) = if is_sys {
                 ("System Sounds".to_string(), String::new())
             } else {
-                resolve_process_info(pid).unwrap_or_else(|| (format!("App #{pid}"), String::new()))
+                resolve_process_info(pid, session_disp.as_deref())
+                    .unwrap_or_else(|| (session_disp.unwrap_or_else(|| format!("App #{pid}")), String::new()))
             };
 
             out.push(SessionEntry {
@@ -611,7 +691,7 @@ fn collect_sessions(
     out
 }
 
-fn resolve_process_info(pid: u32) -> Option<(String, String)> {
+fn resolve_process_info(pid: u32, session_display_name: Option<&str>) -> Option<(String, String)> {
     let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
     let mut buf = [0u16; 260];
     let mut len = buf.len() as u32;
@@ -632,11 +712,109 @@ fn resolve_process_info(pid: u32) -> Option<(String, String)> {
     }
     let path = String::from_utf16_lossy(&buf[..len as usize]);
     let stem = Path::new(&path).file_stem().and_then(|s| s.to_str())?.trim();
-    if stem.is_empty() {
+
+    let raw_name = query_exe_version_description(&path)
+        .or_else(|| session_display_name.map(|s| s.trim().to_string()))
+        .unwrap_or_else(|| friendly_exe_name(stem));
+    let clean_name = clean_app_display_name(&raw_name, stem);
+    Some((clean_name, path))
+}
+
+fn query_exe_version_description(exe_path: &str) -> Option<String> {
+    let wide_path: Vec<u16> = Path::new(exe_path)
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut handle = 0u32;
+    let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(wide_path.as_ptr()), Some(&mut handle)) };
+    if size == 0 || size > 512 * 1024 {
         return None;
     }
-    let nice = friendly_exe_name(stem);
-    Some((nice, path))
+    let mut block = vec![0u8; size as usize];
+    if unsafe {
+        GetFileVersionInfoW(
+            PCWSTR(wide_path.as_ptr()),
+            0,
+            size,
+            block.as_mut_ptr().cast(),
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+
+    let mut trans_ptr: *mut c_void = std::ptr::null_mut();
+    let mut trans_len = 0u32;
+    let mut lang_cp = "040904B0".to_string();
+    if unsafe {
+        VerQueryValueW(
+            block.as_ptr().cast(),
+            w!("\\VarFileInfo\\Translation"),
+            &mut trans_ptr,
+            &mut trans_len,
+        )
+    }
+    .as_bool()
+        && !trans_ptr.is_null()
+        && trans_len >= 4
+    {
+        let pair = unsafe { std::slice::from_raw_parts(trans_ptr as *const u16, 2) };
+        lang_cp = format!("{:04X}{:04X}", pair[0], pair[1]);
+    }
+
+    for key in ["FileDescription", "ProductName"] {
+        let sub = format!("\\StringFileInfo\\{lang_cp}\\{key}");
+        let sub_w: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut str_ptr: *mut c_void = std::ptr::null_mut();
+        let mut str_len = 0u32;
+        if unsafe {
+            VerQueryValueW(
+                block.as_ptr().cast(),
+                PCWSTR(sub_w.as_ptr()),
+                &mut str_ptr,
+                &mut str_len,
+            )
+        }
+        .as_bool()
+            && !str_ptr.is_null()
+            && str_len > 1
+        {
+            let slice = unsafe {
+                std::slice::from_raw_parts(str_ptr as *const u16, str_len as usize)
+            };
+            let s = String::from_utf16_lossy(slice)
+                .trim_end_matches('\0')
+                .trim()
+                .to_string();
+            if !s.is_empty() && !s.starts_with('@') {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+fn clean_app_display_name(raw: &str, exe_stem: &str) -> String {
+    let stem_nice = friendly_exe_name(exe_stem);
+    let lower_stem = exe_stem.to_ascii_lowercase();
+    if matches!(
+        lower_stem.as_str(),
+        "brave" | "chrome" | "msedge" | "firefox" | "opera" | "spotify" | "discord" | "vlc"
+    ) {
+        return stem_nice;
+    }
+    let trimmed = raw
+        .trim()
+        .trim_end_matches(".exe")
+        .trim_end_matches(".EXE")
+        .trim();
+    if trimmed.is_empty() {
+        stem_nice
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn friendly_exe_name(stem: &str) -> String {
@@ -665,7 +843,7 @@ fn friendly_exe_name(stem: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_mmdevice_id_from_interface;
+    use super::{extract_mmdevice_id_from_interface, group_audio_sessions};
 
     #[test]
     fn parses_mmdevice_guid_from_swd_interface_id() {
@@ -675,5 +853,63 @@ mod tests {
             Some("{0.0.0.00000000}.{11223344-5566-7788-99aa-bbccddeeff00}".to_string())
         );
         assert_eq!(extract_mmdevice_id_from_interface("invalid"), None);
+    }
+
+    #[test]
+    fn groups_multi_process_apps_and_keeps_system_sounds_last() {
+        let grouped = group_audio_sessions(vec![
+            (
+                0,
+                "sys".into(),
+                "System Sounds".into(),
+                String::new(),
+                true,
+                1.0,
+                false,
+                true,
+                None,
+            ),
+            (
+                101,
+                "b1".into(),
+                "Brave".into(),
+                r"C:\Program Files\Brave\brave.exe".into(),
+                false,
+                0.8,
+                false,
+                false,
+                None,
+            ),
+            (
+                102,
+                "b2".into(),
+                "Brave".into(),
+                r"C:\Program Files\Brave\brave.exe".into(),
+                false,
+                0.6,
+                false,
+                true,
+                None,
+            ),
+            (
+                201,
+                "s1".into(),
+                "Spotify".into(),
+                r"C:\Apps\Spotify.exe".into(),
+                false,
+                0.9,
+                false,
+                true,
+                None,
+            ),
+        ]);
+
+        assert_eq!(grouped.len(), 3);
+        assert_eq!(grouped[0].name, "Brave");
+        assert_eq!(grouped[0].pids, vec![101, 102]);
+        assert!((grouped[0].volume - 0.6).abs() < 0.01);
+        assert_eq!(grouped[1].name, "Spotify");
+        assert_eq!(grouped[2].name, "System Sounds");
+        assert!(grouped[2].is_system_sounds);
     }
 }
