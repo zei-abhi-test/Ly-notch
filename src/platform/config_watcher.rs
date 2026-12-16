@@ -55,6 +55,15 @@ pub fn ensure_and_load_config(path: &Path) -> Option<NotchConfig> {
     }
 }
 
+pub fn save_config_to_disk(path: &Path, config: &NotchConfig) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(serialized) = toml::to_string_pretty(config) {
+        let _ = fs::write(path, serialized);
+    }
+}
+
 pub struct ConfigWatcher {
     stop_event: HANDLE,
     dir_handle: HANDLE,
