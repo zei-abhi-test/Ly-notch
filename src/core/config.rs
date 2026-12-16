@@ -130,6 +130,7 @@ pub struct ModulesConfig {
     pub file_shelf: bool,
     pub timer: bool,
     pub ipc: bool,
+    pub system_monitor: bool,
 }
 
 impl Default for ModulesConfig {
@@ -143,6 +144,7 @@ impl Default for ModulesConfig {
             file_shelf: true,
             timer: true,
             ipc: true,
+            system_monitor: true,
         }
     }
 }
@@ -189,6 +191,7 @@ pub enum ModuleKind {
     FileShelf,
     Timer,
     Ipc,
+    SystemMonitor,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -211,6 +214,7 @@ pub fn diff_modules(old: &ModulesConfig, new: &ModulesConfig) -> ModuleDiff {
         (ModuleKind::FileShelf, old.file_shelf, new.file_shelf),
         (ModuleKind::Timer, old.timer, new.timer),
         (ModuleKind::Ipc, old.ipc, new.ipc),
+        (ModuleKind::SystemMonitor, old.system_monitor, new.system_monitor),
     ];
 
     let mut diff = ModuleDiff::default();

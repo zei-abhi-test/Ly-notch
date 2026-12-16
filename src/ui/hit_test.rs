@@ -38,6 +38,7 @@ pub enum ControlId {
     MediaPlayPause,
     MediaNext,
     MediaSeekBar,
+    MediaSessionSwitch,
     TimerToggle,
     TimerReset,
     TimerAddMinute,
@@ -45,10 +46,14 @@ pub enum ControlId {
     TimerPreset(u32),
     TimerDismissAlert,
     ShelfClear,
+    ShelfDragAll,
     ShelfChip(usize),
     ActivityDismiss,
     NotificationDismiss,
     NotificationBody,
+    AudioMuteToggle,
+    AudioVolumeSlider,
+    AudioDevice(usize),
     MicPrivacyDot,
 }
 
@@ -68,21 +73,41 @@ pub struct HitRegion {
     pub slider: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct HitRegistry {
     regions: Vec<HitRegion>,
+    recording: bool,
     pub hovered: Option<ControlId>,
     pub pressed: Option<ControlId>,
     pub captured: Option<ControlId>,
 }
 
+impl Default for HitRegistry {
+    fn default() -> Self {
+        Self {
+            regions: Vec::new(),
+            recording: true,
+            hovered: None,
+            pressed: None,
+            captured: None,
+        }
+    }
+}
+
 impl HitRegistry {
     pub fn clear(&mut self) {
         self.regions.clear();
+        self.recording = true;
+    }
+
+    pub fn set_recording(&mut self, enabled: bool) {
+        self.recording = enabled;
     }
 
     pub fn push(&mut self, region: HitRegion) {
-        self.regions.push(region);
+        if self.recording {
+            self.regions.push(region);
+        }
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> Option<&HitRegion> {
@@ -106,12 +131,12 @@ impl HitRegistry {
         self.hovered = next_hover;
 
         let scrub_action = self.captured.and_then(|cap_id| {
-            self.find(cap_id).and_then(|region| {
-                if matches!(region.id, ControlId::MediaSeekBar) {
-                    Some(UiAction::MediaSeekRatio(region.rect.normalized_x(x)))
-                } else {
-                    None
+            self.find(cap_id).and_then(|region| match region.id {
+                ControlId::MediaSeekBar => Some(UiAction::MediaSeekRatio(region.rect.normalized_x(x))),
+                ControlId::AudioVolumeSlider => {
+                    Some(UiAction::VolumeSetLevel(region.rect.normalized_x(x)))
                 }
+                _ => None,
             })
         });
 
@@ -137,11 +162,20 @@ impl HitRegistry {
 
         if let Some(cap_id) = was_captured {
             if let Some(region) = self.find(cap_id) {
-                if matches!(region.id, ControlId::MediaSeekBar) {
-                    return (
-                        Some(UiAction::MediaSeekRatio(region.rect.normalized_x(x))),
-                        dirty,
-                    );
+                match region.id {
+                    ControlId::MediaSeekBar => {
+                        return (
+                            Some(UiAction::MediaSeekRatio(region.rect.normalized_x(x))),
+                            dirty,
+                        );
+                    }
+                    ControlId::AudioVolumeSlider => {
+                        return (
+                            Some(UiAction::VolumeSetLevel(region.rect.normalized_x(x))),
+                            dirty,
+                        );
+                    }
+                    _ => {}
                 }
             }
         }

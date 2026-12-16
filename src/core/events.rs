@@ -14,6 +14,7 @@ pub struct MediaTrack {
     pub title: String,
     pub artist: String,
     pub album_art: Option<Vec<u8>>,
+    pub source_app: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,8 +28,18 @@ pub enum MediaControlAction {
 pub enum CardKind {
     Media,
     Timer,
+    Audio,
+    SysMon,
     Activity,
     Shelf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioOutputDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub is_bluetooth: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -39,6 +50,7 @@ pub enum UiAction {
     MediaPlayPause,
     MediaNext,
     MediaSeekRatio(f32),
+    MediaCycleSession,
     TimerToggle,
     TimerReset,
     TimerAddMinute,
@@ -47,11 +59,14 @@ pub enum UiAction {
     TimerDismissAlert,
     ShelfClear,
     ShelfRemove(usize),
-    ShelfStartDragOut,
+    ShelfStartDragOut(Option<usize>),
     ActivityDismiss,
     NotificationDismiss,
     NotificationActivate,
     VolumeScrollDelta(i16),
+    VolumeSetLevel(f32),
+    VolumeMuteToggle,
+    SelectAudioDevice(usize),
     MicMuteToggle,
 }
 
@@ -59,19 +74,29 @@ pub enum UiAction {
 pub enum PlatformCommand {
     SmtcControl(MediaControlAction),
     SmtcSeekRatio(f32),
+    SmtcCycleSession,
     SyncFocusTimer(Option<u32>),
     ScheduleAlertTimer(Option<u32>),
     PlayTimerChime,
     StartShelfDragOut(Vec<PathBuf>),
     AdjustVolumeSteps(i16),
+    SetVolumeLevel(f32),
+    ToggleRenderMute,
+    SetDefaultAudioDevice(String),
     ToggleMicMute,
-    DismissNotification,
-    ActivateNotification,
+    DismissNotification(u32),
+    ActivateNotification {
+        id: u32,
+        app: String,
+        aumid: String,
+    },
     RenderNow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationPill {
+    pub id: u32,
+    pub aumid: String,
     pub app: String,
     pub title: String,
     pub body: String,
@@ -86,6 +111,7 @@ pub enum PlatformEvent {
     PointerCancel,
     MouseWheel { x: f32, y: f32, delta: i16 },
     DragOutRequested { x: f32, y: f32 },
+    ForegroundAppChanged,
     FullscreenChanged(bool),
     DpiChanged {
         dpi: u32,
@@ -96,14 +122,36 @@ pub enum PlatformEvent {
     ConfigFileChanged,
     MediaMetadataUpdated(Option<MediaTrack>),
     MediaPlaybackChanged(PlaybackState),
+    MediaTimeline {
+        position_ms: u64,
+        duration_ms: u64,
+    },
+    MediaTick,
+    MediaSessionsChanged {
+        count: usize,
+        active_index: usize,
+        app_name: String,
+    },
+    AudioOutputChanged {
+        device_name: String,
+        is_bluetooth: bool,
+    },
+    MicMuteChanged {
+        muted: bool,
+    },
     AudioPcmFrame {
         samples: Vec<f32>,
         sample_rate: u32,
+    },
+    VolumeSynced {
+        level: f32,
+        muted: bool,
     },
     VolumeChanged {
         level: f32,
         muted: bool,
     },
+    AudioDeviceListUpdated(Vec<AudioOutputDevice>),
     BrightnessChanged(u8),
     CapsLockChanged(bool),
     PowerStatusChanged {
@@ -122,11 +170,14 @@ pub enum PlatformEvent {
         payload: Option<ScriptOutputPayload>,
     },
     TimerTick,
+    SysMonTick,
     TrayToggleTimerRequested,
     ShelfDragState(bool),
     FilesDropped(Vec<PathBuf>),
     #[cfg_attr(not(feature = "notifications-winrt"), allow(dead_code))]
     NotificationReceived(NotificationPill),
+    #[cfg_attr(not(feature = "notifications-winrt"), allow(dead_code))]
+    NotificationRemoved(u32),
     TrayReloadRequested,
     TrayExitRequested,
 }

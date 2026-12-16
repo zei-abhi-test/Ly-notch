@@ -4,16 +4,18 @@ use std::thread::{self, JoinHandle};
 
 use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, AudioSessionStateActive, IAudioSessionControl, IAudioSessionEvents,
+    eCapture, AudioSessionStateActive, IAudioSessionControl, IAudioSessionEvents,
     IAudioSessionEvents_Impl, IAudioSessionManager2, IAudioSessionNotification,
-    IAudioSessionNotification_Impl, IMMDeviceEnumerator, MMDeviceEnumerator,
+    IAudioSessionNotification_Impl, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET, REG_QWORD,
-    REG_VALUE_TYPE,
+    HKEY_CURRENT_USER, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET, REG_QWORD, REG_VALUE_TYPE,
 };
+use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::{implement, w, GUID, PCWSTR, PWSTR};
@@ -23,8 +25,6 @@ use crate::platform::window::WM_APP_WAKE;
 
 const WEBCAM_SUBKEY: PCWSTR =
     w!("Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam");
-const MIC_SUBKEY: PCWSTR =
-    w!("Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone");
 
 #[implement(IAudioSessionNotification)]
 struct CaptureSessionNotifier {
@@ -32,7 +32,10 @@ struct CaptureSessionNotifier {
 }
 
 impl IAudioSessionNotification_Impl for CaptureSessionNotifier_Impl {
-    fn OnSessionCreated(&self, _newsession: Option<&IAudioSessionControl>) -> windows::core::Result<()> {
+    fn OnSessionCreated(
+        &self,
+        _newsession: Option<&IAudioSessionControl>,
+    ) -> windows::core::Result<()> {
         unsafe {
             let _ = SetEvent(self.signal_event);
         }
@@ -55,19 +58,31 @@ impl IAudioSessionEvents_Impl for CaptureSessionEvents_Impl {
     fn OnSimpleVolumeChanged(&self, _: f32, _: BOOL, _: *const GUID) -> windows::core::Result<()> {
         Ok(())
     }
-    fn OnChannelVolumeChanged(&self, _: u32, _: *const f32, _: u32, _: *const GUID) -> windows::core::Result<()> {
+    fn OnChannelVolumeChanged(
+        &self,
+        _: u32,
+        _: *const f32,
+        _: u32,
+        _: *const GUID,
+    ) -> windows::core::Result<()> {
         Ok(())
     }
     fn OnGroupingParamChanged(&self, _: *const GUID, _: *const GUID) -> windows::core::Result<()> {
         Ok(())
     }
-    fn OnStateChanged(&self, _newstate: windows::Win32::Media::Audio::AudioSessionState) -> windows::core::Result<()> {
+    fn OnStateChanged(
+        &self,
+        _newstate: windows::Win32::Media::Audio::AudioSessionState,
+    ) -> windows::core::Result<()> {
         unsafe {
             let _ = SetEvent(self.signal_event);
         }
         Ok(())
     }
-    fn OnSessionDisconnected(&self, _: windows::Win32::Media::Audio::AudioSessionDisconnectReason) -> windows::core::Result<()> {
+    fn OnSessionDisconnected(
+        &self,
+        _: windows::Win32::Media::Audio::AudioSessionDisconnectReason,
+    ) -> windows::core::Result<()> {
         unsafe {
             let _ = SetEvent(self.signal_event);
         }
@@ -122,20 +137,20 @@ fn privacy_worker(stop_event: HANDLE, hwnd: HWND, event_tx: Sender<PlatformEvent
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
 
     let cam_event = unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default();
-    let mic_event = unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default();
     let audio_event = unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default();
 
     let cam_key = open_notify_key(WEBCAM_SUBKEY);
-    let mic_key = open_notify_key(MIC_SUBKEY);
-
-    let capture_mgr = init_capture_session_manager();
-    let notifier: Option<IAudioSessionNotification> = capture_mgr.as_ref().and_then(|mgr| {
+    let capture_managers = init_capture_session_managers();
+    let mut notifiers: Vec<(IAudioSessionManager2, IAudioSessionNotification)> = Vec::new();
+    for mgr in &capture_managers {
         let cb: IAudioSessionNotification = CaptureSessionNotifier {
             signal_event: audio_event,
         }
         .into();
-        unsafe { mgr.RegisterSessionNotification(&cb).ok().map(|_| cb) }
-    });
+        if unsafe { mgr.RegisterSessionNotification(&cb) }.is_ok() {
+            notifiers.push((mgr.clone(), cb));
+        }
+    }
 
     let mut last_state = (false, false);
     let mut registered_sessions: Vec<(IAudioSessionControl, IAudioSessionEvents)> = Vec::new();
@@ -144,18 +159,15 @@ fn privacy_worker(stop_event: HANDLE, hwnd: HWND, event_tx: Sender<PlatformEvent
         if let Some(key) = cam_key {
             arm_reg_notify(key, cam_event);
         }
-        if let Some(key) = mic_key {
-            arm_reg_notify(key, mic_event);
-        }
 
         unregister_sessions(&mut registered_sessions);
-        let camera = is_consent_store_active(WEBCAM_SUBKEY);
-        let mic = is_consent_store_active(MIC_SUBKEY)
-            || has_active_capture_session(
-                capture_mgr.as_ref(),
-                audio_event,
-                &mut registered_sessions,
-            );
+        let boot_ft = os_boot_filetime();
+        let camera = is_consent_store_active(WEBCAM_SUBKEY, boot_ft);
+        let mic = has_any_active_capture_session(
+            &capture_managers,
+            audio_event,
+            &mut registered_sessions,
+        );
 
         if (camera, mic) != last_state {
             last_state = (camera, mic);
@@ -165,29 +177,30 @@ fn privacy_worker(stop_event: HANDLE, hwnd: HWND, event_tx: Sender<PlatformEvent
             }
         }
 
-        let handles = [stop_event, cam_event, mic_event, audio_event];
+        let handles = [stop_event, cam_event, audio_event];
         let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
-        if wait == WAIT_OBJECT_0 || wait.0 > WAIT_OBJECT_0.0 + 3 {
+        if wait == WAIT_OBJECT_0 || wait.0 > WAIT_OBJECT_0.0 + 2 {
             break;
         }
     }
 
     unregister_sessions(&mut registered_sessions);
 
-    if let (Some(mgr), Some(cb)) = (capture_mgr.as_ref(), notifier.as_ref()) {
+    for (mgr, cb) in notifiers {
         unsafe {
-            let _ = mgr.UnregisterSessionNotification(cb);
+            let _ = mgr.UnregisterSessionNotification(&cb);
         }
     }
     if let Some(key) = cam_key {
-        unsafe { let _ = RegCloseKey(key); }
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
     }
-    if let Some(key) = mic_key {
-        unsafe { let _ = RegCloseKey(key); }
-    }
-    for h in [cam_event, mic_event, audio_event] {
+    for h in [cam_event, audio_event] {
         if !h.is_invalid() {
-            unsafe { let _ = CloseHandle(h); }
+            unsafe {
+                let _ = CloseHandle(h);
+            }
         }
     }
     if com_ok {
@@ -195,9 +208,21 @@ fn privacy_worker(stop_event: HANDLE, hwnd: HWND, event_tx: Sender<PlatformEvent
     }
 }
 
+fn os_boot_filetime() -> u64 {
+    let ft = unsafe { GetSystemTimeAsFileTime() };
+    let now_100ns = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    let uptime_100ns = unsafe { GetTickCount64() }.saturating_mul(10_000);
+    now_100ns.saturating_sub(uptime_100ns)
+}
+
+fn is_timestamp_live_since_boot(start: u64, stop: u64, boot_ft: u64) -> bool {
+    start > 0 && stop == 0 && start >= boot_ft
+}
+
 fn open_notify_key(subkey: PCWSTR) -> Option<HKEY> {
     let mut key = HKEY::default();
-    let err = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ | KEY_NOTIFY, &mut key) };
+    let err =
+        unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ | KEY_NOTIFY, &mut key) };
     (err.0 == 0).then_some(key)
 }
 
@@ -209,20 +234,20 @@ fn arm_reg_notify(key: HKEY, event: HANDLE) {
     }
 }
 
-fn is_consent_store_active(subkey: PCWSTR) -> bool {
+fn is_consent_store_active(subkey: PCWSTR, boot_ft: u64) -> bool {
     let mut root = HKEY::default();
     if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut root) }.0 != 0 {
         return false;
     }
-    let active = check_key_tree_active(root, 0);
+    let active = check_key_tree_active(root, 0, boot_ft);
     unsafe {
         let _ = RegCloseKey(root);
     }
     active
 }
 
-fn check_key_tree_active(key: HKEY, depth: u8) -> bool {
-    if query_last_used_stop_zero(key) {
+fn check_key_tree_active(key: HKEY, depth: u8, boot_ft: u64) -> bool {
+    if query_last_used_stop_zero(key, boot_ft) {
         return true;
     }
     if depth >= 2 {
@@ -251,18 +276,10 @@ fn check_key_tree_active(key: HKEY, depth: u8) -> bool {
         index += 1;
 
         let mut child = HKEY::default();
-        if unsafe {
-            RegOpenKeyExW(
-                key,
-                PCWSTR(name_buf.as_ptr()),
-                0,
-                KEY_READ,
-                &mut child,
-            )
-        }
-        .0 == 0
+        if unsafe { RegOpenKeyExW(key, PCWSTR(name_buf.as_ptr()), 0, KEY_READ, &mut child) }.0
+            == 0
         {
-            let found = check_key_tree_active(child, depth + 1);
+            let found = check_key_tree_active(child, depth + 1, boot_ft);
             unsafe {
                 let _ = RegCloseKey(child);
             }
@@ -274,7 +291,7 @@ fn check_key_tree_active(key: HKEY, depth: u8) -> bool {
     false
 }
 
-fn query_last_used_stop_zero(key: HKEY) -> bool {
+fn query_last_used_stop_zero(key: HKEY, boot_ft: u64) -> bool {
     let mut start: u64 = 0;
     let mut start_len = std::mem::size_of::<u64>() as u32;
     let mut ty = REG_VALUE_TYPE::default();
@@ -289,8 +306,7 @@ fn query_last_used_stop_zero(key: HKEY) -> bool {
         )
     }
     .0 == 0
-        && ty == REG_QWORD
-        && start > 0;
+        && ty == REG_QWORD;
 
     if !has_start {
         return false;
@@ -308,16 +324,33 @@ fn query_last_used_stop_zero(key: HKEY) -> bool {
             Some(&mut stop_len),
         )
     }
-    .0 == 0;
+    .0 == 0
+        && ty == REG_QWORD;
 
-    stop_ok && ty == REG_QWORD && stop == 0
+    stop_ok && is_timestamp_live_since_boot(start, stop, boot_ft)
 }
 
-fn init_capture_session_manager() -> Option<IAudioSessionManager2> {
-    let enumerator: IMMDeviceEnumerator =
-        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()? };
-    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole).ok()? };
-    unsafe { device.Activate(CLSCTX_ALL, None).ok() }
+fn init_capture_session_managers() -> Vec<IAudioSessionManager2> {
+    let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+        (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
+    else {
+        return Vec::new();
+    };
+    let Ok(collection) = (unsafe { enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) })
+    else {
+        return Vec::new();
+    };
+    let count = unsafe { collection.GetCount() }.unwrap_or(0);
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        if let Ok(device) = unsafe { collection.Item(i) } {
+            if let Ok(mgr) = unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }
+            {
+                out.push(mgr);
+            }
+        }
+    }
+    out
 }
 
 fn unregister_sessions(sessions: &mut Vec<(IAudioSessionControl, IAudioSessionEvents)>) {
@@ -328,35 +361,49 @@ fn unregister_sessions(sessions: &mut Vec<(IAudioSessionControl, IAudioSessionEv
     }
 }
 
-fn has_active_capture_session(
-    mgr: Option<&IAudioSessionManager2>,
+fn has_any_active_capture_session(
+    managers: &[IAudioSessionManager2],
     signal_event: HANDLE,
     registered: &mut Vec<(IAudioSessionControl, IAudioSessionEvents)>,
 ) -> bool {
-    let Some(mgr) = mgr else {
-        return false;
-    };
-    let Ok(enumerator) = (unsafe { mgr.GetSessionEnumerator() }) else {
-        return false;
-    };
-    let Ok(count) = (unsafe { enumerator.GetCount() }) else {
-        return false;
-    };
-
     let mut any_active = false;
-    for i in 0..count {
-        let Ok(session) = (unsafe { enumerator.GetSession(i) }) else {
+    for mgr in managers {
+        let Ok(enumerator) = (unsafe { mgr.GetSessionEnumerator() }) else {
             continue;
         };
-        let ev: IAudioSessionEvents = CaptureSessionEvents { signal_event }.into();
-        if unsafe { session.RegisterAudioSessionNotification(&ev) }.is_ok() {
-            registered.push((session.clone(), ev));
-        }
-        if let Ok(state) = unsafe { session.GetState() } {
-            if state == AudioSessionStateActive {
-                any_active = true;
+        let Ok(count) = (unsafe { enumerator.GetCount() }) else {
+            continue;
+        };
+        for i in 0..count {
+            let Ok(session) = (unsafe { enumerator.GetSession(i) }) else {
+                continue;
+            };
+            let ev: IAudioSessionEvents = CaptureSessionEvents { signal_event }.into();
+            if unsafe { session.RegisterAudioSessionNotification(&ev) }.is_ok() {
+                registered.push((session.clone(), ev));
+            }
+            if let Ok(state) = unsafe { session.GetState() } {
+                if state == AudioSessionStateActive {
+                    any_active = true;
+                }
             }
         }
     }
     any_active
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_timestamp_live_since_boot;
+
+    #[test]
+    fn rejects_stale_pre_boot_consent_store_timestamps() {
+        let boot_ft = 134_700_000_000_000_000_u64;
+        // Sept 2026 stale Brave timestamp (< boot_ft) with Stop=0 must NOT light indicator.
+        assert!(!is_timestamp_live_since_boot(134_328_321_863_145_951, 0, boot_ft));
+        // Stopped session after boot must NOT light indicator.
+        assert!(!is_timestamp_live_since_boot(boot_ft + 10_000, boot_ft + 20_000, boot_ft));
+        // Active session started since current boot with Stop=0 IS live.
+        assert!(is_timestamp_live_since_boot(boot_ft + 10_000, 0, boot_ft));
+    }
 }

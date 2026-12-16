@@ -6,10 +6,11 @@ use crate::core::activities::{
 };
 use crate::core::config::{parse_hex_color, NotchConfig};
 use crate::core::events::{
-    CardKind, MediaControlAction, MediaTrack, NotificationPill, PlatformCommand, PlatformEvent,
-    PlaybackState, UiAction,
+    AudioOutputDevice, CardKind, MediaControlAction, MediaTrack, NotificationPill, PlatformCommand,
+    PlatformEvent, PlaybackState, UiAction,
 };
 use crate::core::shelf::FileShelf;
+use crate::core::sysmon::{SysMonSample, SysMonSnapshot, SysMonState};
 use crate::core::timer::{FocusTimer, TimerMode, TimerStatus};
 
 pub const VISUALIZER_BARS: usize = 16;
@@ -75,6 +76,11 @@ pub struct MediaState {
     pub playback: PlaybackState,
     pub art_revision: u64,
     pub position_ratio: f32,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub session_count: usize,
+    pub active_session_index: usize,
+    pub source_app: String,
 }
 
 impl Default for MediaState {
@@ -84,8 +90,32 @@ impl Default for MediaState {
             playback: PlaybackState::Stopped,
             art_revision: 0,
             position_ratio: 0.0,
+            position_ms: 0,
+            duration_ms: 0,
+            session_count: 0,
+            active_session_index: 0,
+            source_app: String::new(),
         }
     }
+}
+
+impl MediaState {
+    pub fn formatted_times(&self) -> (String, String) {
+        if self.duration_ms == 0 {
+            return (String::new(), String::new());
+        }
+        (
+            format_mm_ss(self.position_ms),
+            format_mm_ss(self.duration_ms),
+        )
+    }
+}
+
+fn format_mm_ss(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    format!("{mins:02}:{secs:02}")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -94,13 +124,13 @@ pub enum SystemOsdKind {
     Brightness { percent: u8 },
     CapsLock { enabled: bool },
     Battery { percent: u8, charging: bool },
+    MicMute { muted: bool },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TransientAlert {
     SystemOsd(SystemOsdKind),
     Notification(NotificationPill),
-    #[allow(dead_code)]
     DeviceBanner {
         title: String,
         subtitle: String,
@@ -139,6 +169,7 @@ impl Default for BatteryState {
 pub struct PrivacyState {
     pub camera_active: bool,
     pub mic_active: bool,
+    pub mic_muted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -205,14 +236,23 @@ pub struct UiSnapshot {
     pub has_track: bool,
     pub art_revision: u64,
     pub media_position_ratio: f32,
+    pub media_source_app: String,
+    pub media_session_count: usize,
+    pub media_session_index: usize,
+    pub media_elapsed_text: String,
+    pub media_duration_text: String,
     pub bars: [f32; VISUALIZER_BARS],
     pub active_alert: Option<TransientAlert>,
     pub battery: BatteryState,
     pub privacy: PrivacyState,
+    pub volume_level: f32,
+    pub volume_muted: bool,
+    pub audio_devices: Vec<AudioOutputDevice>,
     pub activity: Option<ActivitySnapshot>,
     pub script_pill: Option<ScriptPillSnapshot>,
     pub timer: TimerSnapshot,
     pub shelf: ShelfSnapshot,
+    pub sysmon: SysMonSnapshot,
 }
 
 impl Default for UiSnapshot {
@@ -238,10 +278,18 @@ impl Default for UiSnapshot {
             has_track: false,
             art_revision: 0,
             media_position_ratio: 0.0,
+            media_source_app: String::new(),
+            media_session_count: 0,
+            media_session_index: 0,
+            media_elapsed_text: String::new(),
+            media_duration_text: String::new(),
             bars: [0.0; VISUALIZER_BARS],
             active_alert: None,
             battery: BatteryState::default(),
             privacy: PrivacyState::default(),
+            volume_level: 1.0,
+            volume_muted: false,
+            audio_devices: Vec::new(),
             activity: None,
             script_pill: None,
             timer: TimerSnapshot {
@@ -252,6 +300,7 @@ impl Default for UiSnapshot {
                 formatted: default_timer.formatted(),
             },
             shelf: ShelfSnapshot::default(),
+            sysmon: SysMonSnapshot::default(),
         }
     }
 }
@@ -271,6 +320,7 @@ pub const TOP_PADDING: f32 = 8.0;
 pub struct NotchCore {
     pub hovered: bool,
     pub hidden_fullscreen: bool,
+    pub dpi: f32,
     pub dpi_scale: f32,
     pub should_exit: bool,
     pub config: NotchConfig,
@@ -280,10 +330,14 @@ pub struct NotchCore {
     pub alert_queue: VecDeque<TransientAlert>,
     pub battery: BatteryState,
     pub privacy: PrivacyState,
+    pub volume_level: f32,
+    pub volume_muted: bool,
+    pub audio_devices: Vec<AudioOutputDevice>,
     pub activities: ActivityQueue,
     pub scripts: BTreeMap<String, ScriptOutputPayload>,
     pub timer: FocusTimer,
     pub shelf: FileShelf,
+    pub sysmon: SysMonState,
     pub active_card: Option<CardKind>,
 }
 
@@ -294,6 +348,7 @@ impl Default for NotchCore {
         Self {
             hovered: false,
             hidden_fullscreen: false,
+            dpi: 96.0,
             dpi_scale: 1.0,
             should_exit: false,
             config,
@@ -303,10 +358,14 @@ impl Default for NotchCore {
             alert_queue: VecDeque::new(),
             battery: BatteryState::default(),
             privacy: PrivacyState::default(),
+            volume_level: 1.0,
+            volume_muted: false,
+            audio_devices: Vec::new(),
             activities: ActivityQueue::default(),
             scripts: BTreeMap::new(),
             timer: FocusTimer::default(),
             shelf: FileShelf::default(),
+            sysmon: SysMonState::default(),
             active_card: None,
         }
     }
@@ -322,6 +381,12 @@ impl NotchCore {
         }
         if self.config.modules.timer {
             cards.push(CardKind::Timer);
+        }
+        if self.config.modules.system_osd {
+            cards.push(CardKind::Audio);
+        }
+        if self.config.modules.system_monitor {
+            cards.push(CardKind::SysMon);
         }
         if self.config.modules.ipc && !self.activities.is_empty() {
             cards.push(CardKind::Activity);
@@ -437,6 +502,18 @@ impl NotchCore {
                 progress: None,
                 accent: self.theme.accent,
             },
+            CardKind::Audio => SecondaryBubbleSnapshot {
+                kind: CardKind::Audio,
+                glyph: "V".to_string(),
+                progress: Some(if self.volume_muted { 0.0 } else { self.volume_level }),
+                accent: self.theme.accent,
+            },
+            CardKind::SysMon => SecondaryBubbleSnapshot {
+                kind: CardKind::SysMon,
+                glyph: "S".to_string(),
+                progress: Some((self.sysmon.latest.cpu_pct / 100.0).clamp(0.0, 1.0)),
+                accent: self.theme.accent,
+            },
         };
         Some(snap)
     }
@@ -513,6 +590,8 @@ impl NotchCore {
                     (w, 32.0, 16.0, 1.0)
                 }
                 CardKind::Shelf => (180.0, 34.0, 17.0, 1.0),
+                CardKind::Audio => (180.0, 34.0, 17.0, 1.0),
+                CardKind::SysMon => (180.0, 34.0, 17.0, 1.0),
             };
 
             if secondary.is_some() {
@@ -576,6 +655,17 @@ impl NotchCore {
 
     pub fn is_visible(&self) -> bool {
         !(self.hidden_fullscreen && self.config.general.hide_in_fullscreen)
+    }
+
+    pub fn is_sysmon_active(&self) -> bool {
+        self.config.modules.system_monitor
+            && self.is_visible()
+            && self.hovered
+            && self.resolved_card() == CardKind::SysMon
+    }
+
+    pub fn apply_sysmon_sample(&mut self, sample: SysMonSample) {
+        self.sysmon.push_sample(sample);
     }
 
     pub fn apply_fullscreen(&mut self, fullscreen: bool) -> StateEffects {
@@ -658,6 +748,18 @@ impl NotchCore {
         }
     }
 
+    #[cfg_attr(not(feature = "notifications-winrt"), allow(dead_code))]
+    pub fn remove_notification(&mut self, id: u32) -> Option<Option<u32>> {
+        self.alert_queue.retain(|a| {
+            !matches!(a, TransientAlert::Notification(n) if n.id == id)
+        });
+        if matches!(self.active_alert, Some(TransientAlert::Notification(ref n)) if n.id == id) {
+            Some(self.advance_alert())
+        } else {
+            None
+        }
+    }
+
     pub fn handle_action(&mut self, action: UiAction, now: Instant) -> Vec<PlatformCommand> {
         let mut cmds = Vec::new();
         match action {
@@ -684,9 +786,17 @@ impl NotchCore {
                 cmds.push(PlatformCommand::SmtcControl(MediaControlAction::Next));
             }
             UiAction::MediaSeekRatio(ratio) => {
-                self.media.position_ratio = ratio.clamp(0.0, 1.0);
-                cmds.push(PlatformCommand::SmtcSeekRatio(self.media.position_ratio));
+                let clamped = ratio.clamp(0.0, 1.0);
+                self.media.position_ratio = clamped;
+                if self.media.duration_ms > 0 {
+                    self.media.position_ms =
+                        ((self.media.duration_ms as f64) * (clamped as f64)).round() as u64;
+                }
+                cmds.push(PlatformCommand::SmtcSeekRatio(clamped));
                 cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::MediaCycleSession => {
+                cmds.push(PlatformCommand::SmtcCycleSession);
             }
             UiAction::TimerToggle => {
                 self.timer.toggle_start_pause(now);
@@ -731,9 +841,19 @@ impl NotchCore {
                 self.shelf.remove_at(idx);
                 cmds.push(PlatformCommand::RenderNow);
             }
-            UiAction::ShelfStartDragOut => {
-                if !self.shelf.is_empty() {
-                    cmds.push(PlatformCommand::StartShelfDragOut(self.shelf.items.clone()));
+            UiAction::ShelfStartDragOut(maybe_idx) => {
+                let paths = match maybe_idx {
+                    Some(idx) => self
+                        .shelf
+                        .items
+                        .get(idx)
+                        .cloned()
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                    None => self.shelf.items.clone(),
+                };
+                if !paths.is_empty() {
+                    cmds.push(PlatformCommand::StartShelfDragOut(paths));
                 }
             }
             UiAction::ActivityDismiss => {
@@ -744,19 +864,50 @@ impl NotchCore {
                 }
             }
             UiAction::NotificationDismiss => {
+                let notif_id = match &self.active_alert {
+                    Some(TransientAlert::Notification(n)) => Some(n.id),
+                    _ => None,
+                };
                 let next = self.advance_alert();
                 cmds.push(PlatformCommand::ScheduleAlertTimer(next));
-                cmds.push(PlatformCommand::DismissNotification);
+                if let Some(id) = notif_id {
+                    cmds.push(PlatformCommand::DismissNotification(id));
+                }
                 cmds.push(PlatformCommand::RenderNow);
             }
             UiAction::NotificationActivate => {
+                let notif_info = match &self.active_alert {
+                    Some(TransientAlert::Notification(n)) => {
+                        Some((n.id, n.app.clone(), n.aumid.clone()))
+                    }
+                    _ => None,
+                };
                 let next = self.advance_alert();
                 cmds.push(PlatformCommand::ScheduleAlertTimer(next));
-                cmds.push(PlatformCommand::ActivateNotification);
+                if let Some((id, app, aumid)) = notif_info {
+                    cmds.push(PlatformCommand::ActivateNotification { id, app, aumid });
+                }
                 cmds.push(PlatformCommand::RenderNow);
             }
             UiAction::VolumeScrollDelta(delta) => {
                 cmds.push(PlatformCommand::AdjustVolumeSteps(delta));
+            }
+            UiAction::VolumeSetLevel(level) => {
+                let clamped = level.clamp(0.0, 1.0);
+                self.volume_level = clamped;
+                if clamped > 0.01 {
+                    self.volume_muted = false;
+                }
+                cmds.push(PlatformCommand::SetVolumeLevel(clamped));
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::VolumeMuteToggle => {
+                cmds.push(PlatformCommand::ToggleRenderMute);
+            }
+            UiAction::SelectAudioDevice(idx) => {
+                if let Some(dev) = self.audio_devices.get(idx) {
+                    cmds.push(PlatformCommand::SetDefaultAudioDevice(dev.id.clone()));
+                }
             }
             UiAction::MicMuteToggle => {
                 cmds.push(PlatformCommand::ToggleMicMute);
@@ -779,6 +930,15 @@ impl NotchCore {
         if self.media.track == track {
             return false;
         }
+        if let Some(ref t) = track {
+            if !t.source_app.is_empty() {
+                self.media.source_app = t.source_app.clone();
+            }
+        } else {
+            self.media.position_ms = 0;
+            self.media.duration_ms = 0;
+            self.media.position_ratio = 0.0;
+        }
         self.media.track = track;
         self.media.art_revision = self.media.art_revision.wrapping_add(1);
         true
@@ -792,9 +952,98 @@ impl NotchCore {
         true
     }
 
+    pub fn apply_media_timeline(&mut self, position_ms: u64, duration_ms: u64) -> bool {
+        let ratio = if duration_ms > 0 {
+            ((position_ms.min(duration_ms)) as f64 / duration_ms as f64) as f32
+        } else {
+            0.0
+        };
+        if self.media.position_ms == position_ms
+            && self.media.duration_ms == duration_ms
+            && (self.media.position_ratio - ratio).abs() < 0.001
+        {
+            return false;
+        }
+        self.media.position_ms = position_ms.min(duration_ms);
+        self.media.duration_ms = duration_ms;
+        self.media.position_ratio = ratio.clamp(0.0, 1.0);
+        true
+    }
+
+    pub fn tick_media_second(&mut self) -> bool {
+        if self.media.playback != PlaybackState::Playing || self.media.duration_ms == 0 {
+            return false;
+        }
+        let next = (self.media.position_ms + 1000).min(self.media.duration_ms);
+        self.apply_media_timeline(next, self.media.duration_ms)
+    }
+
+    pub fn apply_media_sessions(
+        &mut self,
+        count: usize,
+        active_index: usize,
+        app_name: String,
+    ) -> bool {
+        if self.media.session_count == count
+            && self.media.active_session_index == active_index
+            && self.media.source_app == app_name
+        {
+            return false;
+        }
+        self.media.session_count = count;
+        self.media.active_session_index = active_index;
+        if !app_name.is_empty() {
+            self.media.source_app = app_name;
+        }
+        true
+    }
+
+    pub fn apply_audio_output_changed(
+        &mut self,
+        device_name: String,
+        is_bluetooth: bool,
+    ) -> Option<u32> {
+        let subtitle = if is_bluetooth {
+            "Bluetooth Audio Connected"
+        } else {
+            "Audio Output Switched"
+        };
+        let accent = if is_bluetooth {
+            RgbaColor::from_rgb_u8(0x38, 0xBD, 0xF8)
+        } else {
+            RgbaColor::from_rgb_u8(0x22, 0xC5, 0x5E)
+        };
+        self.push_alert(TransientAlert::DeviceBanner {
+            title: device_name,
+            subtitle: subtitle.to_string(),
+            accent,
+        })
+    }
+
+    pub fn apply_mic_mute(&mut self, muted: bool) -> Option<u32> {
+        self.privacy.mic_muted = muted;
+        self.push_alert(TransientAlert::SystemOsd(SystemOsdKind::MicMute { muted }))
+    }
+
+    pub fn sync_volume(&mut self, level: f32, muted: bool) {
+        self.volume_level = level.clamp(0.0, 1.0);
+        self.volume_muted = muted;
+    }
+
+    pub fn apply_audio_devices(&mut self, devices: Vec<AudioOutputDevice>) -> bool {
+        if self.audio_devices == devices {
+            return false;
+        }
+        self.audio_devices = devices;
+        true
+    }
+
     pub fn apply_volume(&mut self, level: f32, muted: bool) -> Option<u32> {
+        let clamped = level.clamp(0.0, 1.0);
+        self.volume_level = clamped;
+        self.volume_muted = muted;
         self.push_alert(TransientAlert::SystemOsd(SystemOsdKind::Volume {
-            level: level.clamp(0.0, 1.0),
+            level: clamped,
             muted,
         }))
     }
@@ -924,6 +1173,9 @@ impl NotchCore {
         if !config.modules.file_shelf {
             self.shelf.clear();
         }
+        if !config.modules.system_monitor {
+            self.sysmon.clear();
+        }
         if !config.modules.notifications {
             if matches!(self.active_alert, Some(TransientAlert::Notification(_))) {
                 self.active_alert = None;
@@ -1015,6 +1267,7 @@ mod tests {
             title: "Song".into(),
             artist: "Artist".into(),
             album_art: None,
+            source_app: "Spotify".into(),
         }));
         core.apply_playback(PlaybackState::Paused);
 
@@ -1041,6 +1294,7 @@ mod tests {
             title: "Track".into(),
             artist: "Artist".into(),
             album_art: None,
+            source_app: "Spotify".into(),
         }));
         core.apply_playback(PlaybackState::Playing);
         core.handle_action(UiAction::TimerSetPreset(5), t0);
@@ -1087,5 +1341,108 @@ mod tests {
         ));
         assert!(core.advance_alert().is_none());
         assert!(core.active_alert.is_none());
+    }
+
+    #[test]
+    fn media_timeline_scrub_and_1hz_tick() {
+        let t0 = Instant::now();
+        let mut core = NotchCore::default();
+        core.apply_media_metadata(Some(MediaTrack {
+            title: "Track".into(),
+            artist: "Artist".into(),
+            album_art: None,
+            source_app: "Spotify".into(),
+        }));
+        core.apply_playback(PlaybackState::Playing);
+        core.apply_media_timeline(30_000, 120_000);
+        assert!((core.media.position_ratio - 0.25).abs() < 0.001);
+
+        assert!(core.tick_media_second());
+        assert_eq!(core.media.position_ms, 31_000);
+
+        let cmds = core.handle_action(UiAction::MediaSeekRatio(0.5), t0);
+        assert_eq!(core.media.position_ms, 60_000);
+        assert!(cmds.contains(&PlatformCommand::SmtcSeekRatio(0.5)));
+    }
+
+    #[test]
+    fn audio_output_and_mic_mute_alerts() {
+        let mut core = NotchCore::default();
+        let dur = core.apply_audio_output_changed("AirPods Pro".into(), true);
+        assert!(dur.is_some());
+        assert!(matches!(
+            core.active_alert,
+            Some(TransientAlert::DeviceBanner { .. })
+        ));
+
+        // Coalesce/queue mic mute OSD
+        core.advance_alert();
+        let mic_dur = core.apply_mic_mute(true);
+        assert!(mic_dur.is_some());
+        assert!(core.privacy.mic_muted);
+        assert!(matches!(
+            core.active_alert,
+            Some(TransientAlert::SystemOsd(SystemOsdKind::MicMute { muted: true }))
+        ));
+    }
+
+    #[test]
+    fn notification_dismiss_and_external_removal() {
+        let t0 = Instant::now();
+        let mut core = NotchCore::default();
+        let n1 = NotificationPill {
+            id: 42,
+            aumid: "App!Id".into(),
+            app: "Mail".into(),
+            title: "Hello".into(),
+            body: "World".into(),
+        };
+        let n2 = NotificationPill {
+            id: 99,
+            aumid: "Chat!Id".into(),
+            app: "Chat".into(),
+            title: "Ping".into(),
+            body: "Check in".into(),
+        };
+        assert!(core.push_alert(TransientAlert::Notification(n1)).is_some());
+        assert!(core.push_alert(TransientAlert::Notification(n2)).is_none());
+
+        let cmds = core.handle_action(UiAction::NotificationDismiss, t0);
+        assert!(cmds.contains(&PlatformCommand::DismissNotification(42)));
+        assert!(matches!(
+            core.active_alert,
+            Some(TransientAlert::Notification(ref n)) if n.id == 99
+        ));
+
+        let next = core.remove_notification(99);
+        assert_eq!(next, Some(None));
+        assert!(core.active_alert.is_none());
+    }
+
+    #[test]
+    fn shelf_single_chip_drag_and_all_drag() {
+        let t0 = Instant::now();
+        let mut core = NotchCore::default();
+        core.shelf.add_paths(vec![
+            std::path::PathBuf::from(r"C:\a.txt"),
+            std::path::PathBuf::from(r"C:\b.txt"),
+        ]);
+
+        let single = core.handle_action(UiAction::ShelfStartDragOut(Some(1)), t0);
+        assert_eq!(
+            single,
+            vec![PlatformCommand::StartShelfDragOut(vec![std::path::PathBuf::from(
+                r"C:\b.txt"
+            )])]
+        );
+
+        let all = core.handle_action(UiAction::ShelfStartDragOut(None), t0);
+        assert_eq!(
+            all,
+            vec![PlatformCommand::StartShelfDragOut(vec![
+                std::path::PathBuf::from(r"C:\a.txt"),
+                std::path::PathBuf::from(r"C:\b.txt"),
+            ])]
+        );
     }
 }

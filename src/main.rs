@@ -18,6 +18,7 @@ use crate::core::state::{
     NotchCore, StateEffects, TransientAlert, UiSnapshot, CANVAS_MAX_HEIGHT, CANVAS_MAX_WIDTH,
     TOP_PADDING,
 };
+use crate::platform::audio_devices::{set_default_audio_endpoint, AudioDeviceMonitor};
 use crate::platform::audio_loopback::AudioLoopbackMonitor;
 use crate::platform::config_watcher::{
     default_config_path, ensure_and_load_config, ConfigWatcher,
@@ -25,21 +26,24 @@ use crate::platform::config_watcher::{
 use crate::platform::display::{
     compute_notch_window_rect, enable_per_monitor_dpi_v2, select_target_monitor,
 };
-use crate::platform::drop_shelf::{start_drag_out, DropShelfTarget};
+use crate::platform::drop_shelf::{
+    is_primary_mouse_button_down, start_drag_out, DropShelfTarget,
+};
 use crate::platform::fullscreen::FullscreenWatcher;
 use crate::platform::input::set_keyboard_raw_input;
 use crate::platform::ipc::IpcServer;
 use crate::platform::media_smtc::SmtcMonitor;
-use crate::platform::notifications::NotificationMonitor;
+use crate::platform::notifications::{activate_notification_app, NotificationMonitor};
 use crate::platform::privacy::PrivacyMonitor;
 use crate::platform::scripts::ScriptRunner;
+use crate::platform::sysmon::SysMonCollector;
 use crate::platform::system_osd::SystemOsdMonitor;
 use crate::platform::volume_osd::VolumeOsdMonitor;
 use crate::platform::window::{run_event_loop, NotchAppHandler, NotchWindow};
 use crate::ui::geometry::{
     bubble_rect_from_snapshot, hit_test_island, pill_rect_from_snapshot, IslandHit,
 };
-use crate::ui::hit_test::{CursorKind, HitRegistry};
+use crate::ui::hit_test::{ControlId, CursorKind, HitRegistry};
 use crate::ui::renderer::Renderer;
 use crate::ui::spring::{NotchSprings, SpringParams};
 use crate::ui::widgets::media::AudioVisualizer;
@@ -67,6 +71,7 @@ struct ModuleHandles {
     smtc: Option<SmtcMonitor>,
     loopback: Option<AudioLoopbackMonitor>,
     volume_osd: Option<VolumeOsdMonitor>,
+    audio_devices: Option<AudioDeviceMonitor>,
     system_osd: Option<SystemOsdMonitor>,
     privacy: Option<PrivacyMonitor>,
     ipc: Option<IpcServer>,
@@ -91,6 +96,11 @@ impl ModuleHandles {
                 .modules
                 .system_osd
                 .then(|| VolumeOsdMonitor::start(hwnd, tx.clone()).ok())
+                .flatten(),
+            audio_devices: cfg
+                .modules
+                .system_osd
+                .then(|| AudioDeviceMonitor::start(hwnd, tx.clone()).ok())
                 .flatten(),
             system_osd: cfg
                 .modules
@@ -144,6 +154,7 @@ struct AppState<'a> {
     springs: NotchSprings,
     spring_params: SpringParams,
     visualizer: AudioVisualizer,
+    sysmon: SysMonCollector,
     hits: HitRegistry,
     renderer: Renderer,
     window: &'a NotchWindow,
@@ -151,6 +162,7 @@ struct AppState<'a> {
     modules: ModuleHandles,
     config_path: PathBuf,
     start_instant: Instant,
+    sysmon_sampling: bool,
     bg_tx: Sender<PlatformEvent>,
     bg_rx: Receiver<PlatformEvent>,
 }
@@ -161,14 +173,27 @@ impl<'a> AppState<'a> {
     }
 
     fn to_logical(&self, x: f32, y: f32) -> (f32, f32) {
-        let scale = self.core.dpi_scale.max(0.5);
-        (x / scale, y / scale)
+        let dpi = self.core.dpi.max(48.0);
+        (x * 96.0 / dpi, y * 96.0 / dpi)
     }
 
     fn reschedule_activity_timer(&self) {
         match self.core.activities.next_expiry_ms(self.now_ms()) {
             Some(ms) => self.window.start_activity_timer(ms.min(u32::MAX as u64) as u32),
             None => self.window.stop_activity_timer(),
+        }
+    }
+
+    fn sync_sysmon(&mut self) {
+        let should_run = self.core.is_sysmon_active();
+        if should_run && !self.sysmon_sampling {
+            self.sysmon_sampling = true;
+            let sample = self.sysmon.sample();
+            self.core.apply_sysmon_sample(sample);
+            self.window.sync_sysmon_timer(true);
+        } else if !should_run && self.sysmon_sampling {
+            self.sysmon_sampling = false;
+            self.window.sync_sysmon_timer(false);
         }
     }
 
@@ -179,6 +204,7 @@ impl<'a> AppState<'a> {
             None => (String::new(), String::new(), false),
         };
         let (primary_compact, _) = self.core.resolve_compact_slots();
+        let (media_elapsed_text, media_duration_text) = self.core.media.formatted_times();
         UiSnapshot {
             width: base.width,
             height: base.height,
@@ -199,14 +225,23 @@ impl<'a> AppState<'a> {
             has_track,
             art_revision: self.core.media.art_revision,
             media_position_ratio: self.core.media.position_ratio,
+            media_source_app: self.core.media.source_app.clone(),
+            media_session_count: self.core.media.session_count,
+            media_session_index: self.core.media.active_session_index,
+            media_elapsed_text,
+            media_duration_text,
             bars: self.visualizer.bars,
             active_alert: self.core.active_alert.clone(),
             battery: self.core.battery,
             privacy: self.core.privacy,
+            volume_level: self.core.volume_level,
+            volume_muted: self.core.volume_muted,
+            audio_devices: self.core.audio_devices.clone(),
             activity: self.core.active_activity_snapshot(),
             script_pill: self.core.active_script_pill(),
             timer: self.core.timer_snapshot(),
             shelf: self.core.shelf_snapshot(),
+            sysmon: self.core.sysmon.snapshot(),
         }
     }
 
@@ -228,8 +263,15 @@ impl<'a> AppState<'a> {
                         smtc.send_control(action);
                     }
                 }
-                PlatformCommand::SmtcSeekRatio(_) => {
-                    // Phase C wires TryChangePlaybackPositionAsync on SMTC timeline.
+                PlatformCommand::SmtcSeekRatio(ratio) => {
+                    if let Some(ref smtc) = self.modules.smtc {
+                        smtc.send_seek_ratio(ratio);
+                    }
+                }
+                PlatformCommand::SmtcCycleSession => {
+                    if let Some(ref smtc) = self.modules.smtc {
+                        smtc.cycle_session();
+                    }
                 }
                 PlatformCommand::SyncFocusTimer(interval) => {
                     self.window.sync_focus_timer(interval);
@@ -246,10 +288,44 @@ impl<'a> AppState<'a> {
                 PlatformCommand::StartShelfDragOut(paths) => {
                     let _ = start_drag_out(&paths);
                 }
-                PlatformCommand::AdjustVolumeSteps(_) | PlatformCommand::ToggleMicMute => {
-                    // Phase C wires CoreAudio render volume stepping & capture mute toggle.
+                PlatformCommand::AdjustVolumeSteps(delta) => {
+                    if let Some(ref vo) = self.modules.volume_osd {
+                        vo.adjust_volume_steps(delta);
+                    }
                 }
-                PlatformCommand::DismissNotification | PlatformCommand::ActivateNotification => {
+                PlatformCommand::SetVolumeLevel(level) => {
+                    if let Some(ref vo) = self.modules.volume_osd {
+                        vo.set_volume_scalar(level);
+                    }
+                }
+                PlatformCommand::ToggleRenderMute => {
+                    if let Some(ref vo) = self.modules.volume_osd {
+                        vo.toggle_render_mute();
+                    }
+                }
+                PlatformCommand::SetDefaultAudioDevice(id) => {
+                    if set_default_audio_endpoint(&id) {
+                        if let Some(ref mut vo) = self.modules.volume_osd {
+                            vo.rebind_default_render();
+                        }
+                    }
+                }
+                PlatformCommand::ToggleMicMute => {
+                    if let Some(ref vo) = self.modules.volume_osd {
+                        vo.toggle_mic_mute();
+                    }
+                }
+                PlatformCommand::DismissNotification(id) => {
+                    if let Some(ref notif) = self.modules.notifications {
+                        notif.remove_notification(id);
+                    }
+                    self.springs.set_targets(self.core.target());
+                }
+                PlatformCommand::ActivateNotification { id, aumid, .. } => {
+                    activate_notification_app(&aumid);
+                    if let Some(ref notif) = self.modules.notifications {
+                        notif.remove_notification(id);
+                    }
                     self.springs.set_targets(self.core.target());
                 }
                 PlatformCommand::RenderNow => {
@@ -265,6 +341,7 @@ impl<'a> AppState<'a> {
 
     fn dispatch_action(&mut self, action: UiAction) {
         let cmds = self.core.handle_action(action, Instant::now());
+        self.sync_sysmon();
         self.execute_commands(cmds);
     }
 
@@ -276,6 +353,7 @@ impl<'a> AppState<'a> {
                 self.hits.cancel_interaction();
             }
         }
+        self.sync_sysmon();
 
         if effects.targets_changed {
             self.springs.set_targets(self.core.target());
@@ -296,6 +374,7 @@ impl<'a> AppState<'a> {
             CANVAS_MAX_HEIGHT,
             self.core.config.general.top_margin,
         );
+        self.core.dpi = monitor.dpi.max(96) as f32;
         self.core.dpi_scale = scale;
         self.window.reposition(x, y, phys_w, phys_h);
         let _ = self
@@ -318,6 +397,7 @@ impl<'a> AppState<'a> {
                     self.modules.smtc = None;
                     self.modules.loopback = None;
                     self.visualizer.set_stopped();
+                    self.window.sync_media_timer(false);
                     self.renderer
                         .update_album_art(None, self.core.media.art_revision + 1);
                 }
@@ -327,6 +407,7 @@ impl<'a> AppState<'a> {
                 }
                 ModuleKind::SystemOsd => {
                     self.modules.volume_osd = None;
+                    self.modules.audio_devices = None;
                     self.modules.system_osd = None;
                     let _ = set_keyboard_raw_input(self.window.hwnd, false);
                     self.window.sync_alert_timer(None);
@@ -347,6 +428,11 @@ impl<'a> AppState<'a> {
                 ModuleKind::Notifications => {
                     self.modules.notifications = None;
                 }
+                ModuleKind::SystemMonitor => {
+                    self.sysmon.reset();
+                    self.sysmon_sampling = false;
+                    self.window.sync_sysmon_timer(false);
+                }
             }
         }
         for kind in diff.enabled {
@@ -358,6 +444,8 @@ impl<'a> AppState<'a> {
                     let _ = set_keyboard_raw_input(self.window.hwnd, true);
                     self.modules.volume_osd =
                         VolumeOsdMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
+                    self.modules.audio_devices =
+                        AudioDeviceMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
                     self.modules.system_osd =
                         SystemOsdMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
                 }
@@ -376,7 +464,7 @@ impl<'a> AppState<'a> {
                     self.modules.notifications =
                         NotificationMonitor::start(self.window.hwnd, self.bg_tx.clone());
                 }
-                ModuleKind::Visualizer | ModuleKind::Timer => {}
+                ModuleKind::Visualizer | ModuleKind::Timer | ModuleKind::SystemMonitor => {}
             }
         }
 
@@ -430,7 +518,13 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 let pill = pill_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
                 let bubble = bubble_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
                 let hit = hit_test_island(lx, ly, pill, bubble);
-                let inside = hit != IslandHit::Outside;
+                let in_drop_approach = self.core.config.modules.file_shelf
+                    && is_primary_mouse_button_down()
+                    && lx >= pill.x - 32.0
+                    && lx <= pill.x + pill.width + 32.0
+                    && ly >= 0.0
+                    && ly <= pill.y + pill.height + 24.0;
+                let inside = hit != IslandHit::Outside || in_drop_approach;
 
                 self.window.set_click_through(!inside);
                 if !inside {
@@ -494,9 +588,22 @@ impl<'a> NotchAppHandler for AppState<'a> {
                     self.dispatch_action(UiAction::VolumeScrollDelta(delta));
                 }
             }
-            PlatformEvent::DragOutRequested { .. } => {
+            PlatformEvent::DragOutRequested { x, y } => {
+                let (lx, ly) = self.to_logical(x, y);
+                let chip_idx = self.hits.hit_test(lx, ly).and_then(|region| match region.id {
+                    ControlId::ShelfChip(idx) => Some(Some(idx)),
+                    ControlId::ShelfDragAll => Some(None),
+                    _ => None,
+                });
                 self.hits.cancel_interaction();
-                self.dispatch_action(UiAction::ShelfStartDragOut);
+                if let Some(target_idx) = chip_idx {
+                    self.dispatch_action(UiAction::ShelfStartDragOut(target_idx));
+                }
+            }
+            PlatformEvent::ForegroundAppChanged => {
+                if self.core.is_visible() {
+                    self.window.assert_topmost();
+                }
             }
             PlatformEvent::FullscreenChanged(is_fs) => {
                 let effects = self.core.apply_fullscreen(is_fs);
@@ -508,6 +615,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 rect_y,
             } => {
                 let scale = (dpi.max(96) as f32) / 96.0;
+                self.core.dpi = dpi.max(96) as f32;
                 self.core.dpi_scale = scale;
                 let phys_w = (CANVAS_MAX_WIDTH * scale).round().max(1.0) as i32;
                 let phys_h = (CANVAS_MAX_HEIGHT * scale).round().max(1.0) as i32;
@@ -545,12 +653,72 @@ impl<'a> NotchAppHandler for AppState<'a> {
                         self.window.hwnd,
                         &self.bg_tx,
                     );
+                    self.window.sync_media_timer(
+                        self.core.config.modules.media
+                            && playback == PlaybackState::Playing
+                            && self.core.media.duration_ms > 0,
+                    );
                     if playback != PlaybackState::Playing {
                         self.visualizer.set_stopped();
                     }
                     self.springs.set_targets(self.core.target());
                     self.render_if_visible();
                 }
+            }
+            PlatformEvent::MediaTimeline {
+                position_ms,
+                duration_ms,
+            } => {
+                let changed = self.core.apply_media_timeline(position_ms, duration_ms);
+                self.window.sync_media_timer(
+                    self.core.config.modules.media
+                        && self.core.media.playback == PlaybackState::Playing
+                        && self.core.media.duration_ms > 0,
+                );
+                if changed {
+                    self.springs.set_targets(self.core.target());
+                    self.render_if_visible();
+                }
+            }
+            PlatformEvent::MediaTick => {
+                if self.core.tick_media_second() {
+                    self.render_if_visible();
+                }
+            }
+            PlatformEvent::MediaSessionsChanged {
+                count,
+                active_index,
+                app_name,
+            } => {
+                if self.core.apply_media_sessions(count, active_index, app_name) {
+                    self.render_if_visible();
+                }
+            }
+            PlatformEvent::AudioOutputChanged {
+                device_name,
+                is_bluetooth,
+            } => {
+                if let Some(ref mut vo) = self.modules.volume_osd {
+                    vo.rebind_default_render();
+                }
+                if !self.core.config.modules.system_osd {
+                    return;
+                }
+                if let Some(dur) = self
+                    .core
+                    .apply_audio_output_changed(device_name, is_bluetooth)
+                {
+                    self.window.sync_alert_timer(Some(dur));
+                }
+                self.springs.set_targets(self.core.target());
+                self.render_if_visible();
+            }
+            PlatformEvent::MicMuteChanged { muted } => {
+                if let Some(dur) = self.core.apply_mic_mute(muted) {
+                    self.window.sync_alert_timer(Some(dur));
+                }
+                self.springs.set_targets(self.core.target());
+                self.render_if_visible();
             }
             PlatformEvent::AudioPcmFrame {
                 samples,
@@ -562,6 +730,10 @@ impl<'a> NotchAppHandler for AppState<'a> {
                     self.visualizer.push_pcm_samples(&samples, sample_rate);
                 }
             }
+            PlatformEvent::VolumeSynced { level, muted } => {
+                self.core.sync_volume(level, muted);
+                self.render_if_visible();
+            }
             PlatformEvent::VolumeChanged { level, muted } => {
                 if !self.core.config.modules.system_osd {
                     return;
@@ -571,6 +743,11 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 }
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
+            }
+            PlatformEvent::AudioDeviceListUpdated(devices) => {
+                if self.core.apply_audio_devices(devices) {
+                    self.render_if_visible();
+                }
             }
             PlatformEvent::BrightnessChanged(percent) => {
                 if !self.core.config.modules.system_osd {
@@ -642,6 +819,15 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 let cmds = self.core.sync_timer(Instant::now());
                 self.execute_commands(cmds);
             }
+            PlatformEvent::SysMonTick => {
+                if self.core.is_sysmon_active() {
+                    let sample = self.sysmon.sample();
+                    self.core.apply_sysmon_sample(sample);
+                    self.render_if_visible();
+                } else {
+                    self.sync_sysmon();
+                }
+            }
             PlatformEvent::TrayToggleTimerRequested => {
                 if !self.core.config.modules.timer {
                     return;
@@ -676,6 +862,13 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 }
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
+            }
+            PlatformEvent::NotificationRemoved(id) => {
+                if let Some(next_timer) = self.core.remove_notification(id) {
+                    self.window.sync_alert_timer(next_timer);
+                    self.springs.set_targets(self.core.target());
+                    self.render_if_visible();
+                }
             }
             PlatformEvent::TrayExitRequested => {
                 self.core.handle_event(event);
@@ -717,6 +910,17 @@ impl<'a> NotchAppHandler for AppState<'a> {
             .is_some_and(|region| region.draggable)
     }
 
+    fn hit_test_island_client(&self, x: f32, y: f32) -> bool {
+        if !self.core.is_visible() {
+            return false;
+        }
+        let (lx, ly) = self.to_logical(x, y);
+        let snapshot = self.make_snapshot();
+        let pill = pill_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
+        let bubble = bubble_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
+        hit_test_island(lx, ly, pill, bubble) != IslandHit::Outside
+    }
+
     fn is_pointer_cursor(&self) -> bool {
         self.hits.active_cursor() == CursorKind::Pointer
     }
@@ -747,6 +951,7 @@ fn main() -> Result<()> {
         CANVAS_MAX_HEIGHT,
         core.config.general.top_margin,
     );
+    core.dpi = monitor.dpi.max(96) as f32;
     core.dpi_scale = scale;
 
     let window = NotchWindow::create(win_x, win_y, phys_w, phys_h)?;
@@ -797,6 +1002,7 @@ fn main() -> Result<()> {
         springs,
         spring_params,
         visualizer,
+        sysmon: SysMonCollector::new(),
         hits,
         renderer,
         window: &window,
@@ -804,6 +1010,7 @@ fn main() -> Result<()> {
         modules,
         config_path,
         start_instant: Instant::now(),
+        sysmon_sampling: false,
         bg_tx,
         bg_rx,
     };

@@ -35,6 +35,19 @@ pub fn present_system_osd(kind: SystemOsdKind, theme: &ThemeConfig) -> OsdPresen
                 theme.surface
             },
         },
+        SystemOsdKind::MicMute { muted } => OsdPresentation {
+            label: if muted {
+                "MIC MUTED".to_string()
+            } else {
+                "MIC LIVE".to_string()
+            },
+            fill_ratio: None,
+            accent: if muted {
+                RgbaColor::from_rgb_u8(0xEF, 0x44, 0x44)
+            } else {
+                RgbaColor::from_rgb_u8(0x22, 0xC5, 0x5E)
+            },
+        },
         SystemOsdKind::Battery { percent, charging } => OsdPresentation {
             label: if charging {
                 format!("CHG {percent}%")
