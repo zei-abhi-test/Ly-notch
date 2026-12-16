@@ -6,6 +6,7 @@ pub mod config_watcher;
 pub mod display;
 pub mod drop_shelf;
 pub mod fullscreen;
+pub mod icons;
 pub mod input;
 pub mod ipc;
 pub mod launcher;
