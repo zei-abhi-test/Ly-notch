@@ -20,7 +20,7 @@ use windows::core::{w, PCWSTR};
 use crate::core::events::PlatformEvent;
 use crate::core::todo::{parse_due_input, unix_secs_to_ymd_hms};
 use crate::platform::time::{local_epoch_secs, local_ymd_hms};
-use crate::platform::window::WM_APP_WAKE;
+use crate::platform::window::{apply_capture_exclusion, WM_APP_WAKE};
 
 const IDC_TITLE_EDIT: isize = 201;
 const IDC_DUE_EDIT: isize = 202;
@@ -40,7 +40,11 @@ struct TodoDialogState {
     due_edit: HWND,
 }
 
-pub fn open_add_todo_dialog(main_hwnd: HWND, event_tx: Sender<PlatformEvent>) {
+pub fn open_add_todo_dialog(
+    main_hwnd: HWND,
+    event_tx: Sender<PlatformEvent>,
+    exclude_capture: bool,
+) {
     if DIALOG_OPEN.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -49,12 +53,12 @@ pub fn open_add_todo_dialog(main_hwnd: HWND, event_tx: Sender<PlatformEvent>) {
     let _ = thread::Builder::new()
         .name("ly-notch-todo-dialog".to_string())
         .spawn(move || {
-            run_todo_dialog(HWND(hwnd_raw as *mut c_void), event_tx);
+            run_todo_dialog(HWND(hwnd_raw as *mut c_void), event_tx, exclude_capture);
             DIALOG_OPEN.store(false, Ordering::SeqCst);
         });
 }
 
-fn run_todo_dialog(main_hwnd: HWND, event_tx: Sender<PlatformEvent>) {
+fn run_todo_dialog(main_hwnd: HWND, event_tx: Sender<PlatformEvent>, exclude_capture: bool) {
     let Ok(hinstance) = (unsafe { GetModuleHandleW(None) }) else {
         return;
     };
@@ -96,6 +100,7 @@ fn run_todo_dialog(main_hwnd: HWND, event_tx: Sender<PlatformEvent>) {
     }) else {
         return;
     };
+    apply_capture_exclusion(hwnd, exclude_capture);
 
     let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
     let create_ctrl =

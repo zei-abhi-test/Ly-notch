@@ -30,11 +30,12 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteInlineObject, IDWriteTextFormat,
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    IDWriteTypography, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE,
+    DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -98,6 +99,8 @@ pub struct Renderer {
     center_format: IDWriteTextFormat,
     small_center_format: IDWriteTextFormat,
     large_format: IDWriteTextFormat,
+    timer_format: IDWriteTextFormat,
+    timer_typography: Option<IDWriteTypography>,
     wic_factory: IWICImagingFactory,
     album_bitmap: Option<ID2D1Bitmap1>,
     album_accent: Option<RgbaColor>,
@@ -269,6 +272,34 @@ impl Renderer {
             let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             fmt
         };
+        let timer_format = unsafe {
+            let fmt = dwrite_factory.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                22.0,
+                w!("en-US"),
+            )?;
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            fmt
+        };
+        let timer_typography = unsafe {
+            dwrite_factory.CreateTypography().ok().and_then(|typo| {
+                let feat = DWRITE_FONT_FEATURE {
+                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                    parameter: 1,
+                };
+                if typo.AddFontFeature(feat).is_ok() {
+                    Some(typo)
+                } else {
+                    None
+                }
+            })
+        };
 
         let wic_factory: IWICImagingFactory =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
@@ -312,6 +343,8 @@ impl Renderer {
             center_format,
             small_center_format,
             large_format,
+            timer_format,
+            timer_typography,
             wic_factory,
             album_bitmap: None,
             album_accent: None,
@@ -2407,22 +2440,47 @@ impl Renderer {
             };
             let dw: Vec<u16> = digits.encode_utf16().collect();
             let dr = D2D_RECT_F {
-                left: ring_cx - 38.0,
-                top: ring_cy - 18.0,
-                right: ring_cx + 38.0,
-                bottom: ring_cy + 10.0,
+                left: ring_cx - radius,
+                top: ring_cy - 26.0,
+                right: ring_cx + radius,
+                bottom: ring_cy + 8.0,
             };
             self.text_brush
                 .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
-            self.d2d_context.DrawText(
+            if let Ok(layout) = self._dwrite_factory.CreateTextLayout(
                 &dw,
-                &self.large_format,
-                &dr,
-                &self.text_brush,
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-            let _ = &self.center_format;
+                &self.timer_format,
+                radius * 2.0,
+                34.0,
+            ) {
+                if let Some(ref typo) = self.timer_typography {
+                    let _ = layout.SetTypography(
+                        typo,
+                        DWRITE_TEXT_RANGE {
+                            startPosition: 0,
+                            length: dw.len() as u32,
+                        },
+                    );
+                }
+                self.d2d_context.DrawTextLayout(
+                    D2D_POINT_2F {
+                        x: dr.left,
+                        y: dr.top,
+                    },
+                    &layout,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            } else {
+                self.d2d_context.DrawText(
+                    &dw,
+                    &self.timer_format,
+                    &dr,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
             let center_hint = if snapshot.timer.alert_active {
                 "Time's Up"
             } else if snapshot.timer.mode == TimerMode::Countdown
@@ -2436,9 +2494,9 @@ impl Renderer {
             };
             let chw: Vec<u16> = center_hint.encode_utf16().collect();
             let chr = D2D_RECT_F {
-                left: ring_cx - 36.0,
-                top: ring_cy + 10.0,
-                right: ring_cx + 36.0,
+                left: ring_cx - radius,
+                top: ring_cy + 8.0,
+                right: ring_cx + radius,
                 bottom: ring_cy + 24.0,
             };
             self.text_brush

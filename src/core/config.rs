@@ -125,6 +125,7 @@ pub fn parse_hotkey_spec(raw: &str) -> Option<HotkeyCombo> {
 pub struct GeneralConfig {
     pub monitor: MonitorSelection,
     pub hide_in_fullscreen: bool,
+    pub hide_from_capture: bool,
     pub top_margin: i32,
     pub titlebar_dodge: bool,
     pub auto_collapse_on_link_open: bool,
@@ -138,6 +139,7 @@ impl Default for GeneralConfig {
         Self {
             monitor: MonitorSelection::Primary,
             hide_in_fullscreen: true,
+            hide_from_capture: true,
             top_margin: 0,
             titlebar_dodge: true,
             auto_collapse_on_link_open: true,

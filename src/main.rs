@@ -534,25 +534,29 @@ impl<'a> AppState<'a> {
                     save_config_to_disk(&self.config_path, &self.core.config);
                 }
                 PlatformCommand::OpenAddTodoDialog => {
-                    open_add_todo_dialog(self.window.hwnd, self.bg_tx.clone());
+                    open_add_todo_dialog(
+                        self.window.hwnd,
+                        self.bg_tx.clone(),
+                        self.core.config.general.hide_from_capture,
+                    );
                 }
                 PlatformCommand::SaveTodosDisk => {
                     save_todos_to_disk(&self.todos_path, &self.core.todos);
                     self.sync_sysmon();
                 }
-                PlatformCommand::SetAppVolume { pid, level } => {
+                PlatformCommand::SetAppVolume { pids, level } => {
                     if let Some(ref mixer) = self.modules.audio_mixer {
-                        mixer.set_app_volume(pid, level);
+                        mixer.set_app_volume(pids, level);
                     }
                 }
-                PlatformCommand::ToggleAppMute(pid) => {
+                PlatformCommand::ToggleAppMute(pids) => {
                     if let Some(ref mixer) = self.modules.audio_mixer {
-                        mixer.toggle_app_mute(pid);
+                        mixer.toggle_app_mute(pids);
                     }
                 }
-                PlatformCommand::SetAppAudioRoute { pid, device_id } => {
+                PlatformCommand::SetAppAudioRoute { pids, device_id } => {
                     if let Some(ref mixer) = self.modules.audio_mixer {
-                        mixer.set_app_route(pid, device_id);
+                        mixer.set_app_route(pids, device_id);
                     }
                 }
                 PlatformCommand::RefreshAudioSessions => {
@@ -567,7 +571,11 @@ impl<'a> AppState<'a> {
                     self.spawn_weather_refresh();
                 }
                 PlatformCommand::OpenAddLinkDialog => {
-                    open_add_link_dialog(self.window.hwnd, self.bg_tx.clone());
+                    open_add_link_dialog(
+                        self.window.hwnd,
+                        self.bg_tx.clone(),
+                        self.core.config.general.hide_from_capture,
+                    );
                 }
                 PlatformCommand::DismissNotification(id) => {
                     if let Some(ref notif) = self.modules.notifications {
@@ -760,11 +768,17 @@ impl<'a> AppState<'a> {
         let weather_changed = new_cfg.dashboard != self.core.config.dashboard;
         let hotkey_changed =
             new_cfg.general.toggle_hotkey != self.core.config.general.toggle_hotkey;
+        let capture_changed =
+            new_cfg.general.hide_from_capture != self.core.config.general.hide_from_capture;
 
         let effects = self.core.apply_config(new_cfg);
         if hotkey_changed {
             self.window
                 .register_toggle_hotkey(&self.core.config.general.toggle_hotkey);
+        }
+        if capture_changed {
+            self.window
+                .set_capture_exclusion(self.core.config.general.hide_from_capture);
         }
         self.modules.sync_loopback(
             &self.core.config,
@@ -1185,6 +1199,13 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 }
                 self.dispatch_action(UiAction::TimerToggle);
             }
+            PlatformEvent::TrayToggleCaptureExclusion => {
+                self.core.config.general.hide_from_capture =
+                    !self.core.config.general.hide_from_capture;
+                self.window
+                    .set_capture_exclusion(self.core.config.general.hide_from_capture);
+                save_config_to_disk(&self.config_path, &self.core.config);
+            }
             PlatformEvent::TrayEnableNotificationsRequested => {
                 open_windows_notification_settings();
             }
@@ -1392,6 +1413,10 @@ impl<'a> NotchAppHandler for AppState<'a> {
         self.core.hidden_user
     }
 
+    fn is_capture_excluded(&self) -> bool {
+        self.core.config.general.hide_from_capture
+    }
+
     fn notification_tray_hint(&self) -> Option<&'static str> {
         if self.core.config.modules.notifications {
             self.modules.notif_access.tray_hint()
@@ -1436,6 +1461,7 @@ fn main() -> Result<()> {
     core.dpi_scale = scale;
 
     let window = NotchWindow::create(win_x, win_y, phys_w, phys_h)?;
+    window.set_capture_exclusion(core.config.general.hide_from_capture);
     window.register_toggle_hotkey(&core.config.general.toggle_hotkey);
     let mut renderer = Renderer::new(
         window.hwnd,

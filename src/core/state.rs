@@ -1104,23 +1104,31 @@ impl NotchCore {
             }
             UiAction::AppVolumeSet { pid, level } => {
                 let clamped = level.clamp(0.0, 1.0);
+                let mut pids = vec![pid];
                 if let Some(s) = self.audio_sessions.iter_mut().find(|s| s.pid == pid) {
                     s.volume = clamped;
                     if clamped > 0.01 {
                         s.muted = false;
                     }
+                    if !s.pids.is_empty() {
+                        pids = s.pids.clone();
+                    }
                 }
                 cmds.push(PlatformCommand::SetAppVolume {
-                    pid,
+                    pids,
                     level: clamped,
                 });
                 cmds.push(PlatformCommand::RenderNow);
             }
             UiAction::AppMuteToggle(pid) => {
+                let mut pids = vec![pid];
                 if let Some(s) = self.audio_sessions.iter_mut().find(|s| s.pid == pid) {
                     s.muted = !s.muted;
+                    if !s.pids.is_empty() {
+                        pids = s.pids.clone();
+                    }
                 }
-                cmds.push(PlatformCommand::ToggleAppMute(pid));
+                cmds.push(PlatformCommand::ToggleAppMute(pids));
                 cmds.push(PlatformCommand::RenderNow);
             }
             UiAction::AppCycleRoute(pid) => {
@@ -1139,8 +1147,13 @@ impl NotchCore {
                             }
                         };
                         s.routed_device_id = next_route.clone();
+                        let pids = if s.pids.is_empty() {
+                            vec![pid]
+                        } else {
+                            s.pids.clone()
+                        };
                         cmds.push(PlatformCommand::SetAppAudioRoute {
-                            pid,
+                            pids,
                             device_id: next_route,
                         });
                         cmds.push(PlatformCommand::RenderNow);
