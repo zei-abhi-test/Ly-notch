@@ -17,7 +17,7 @@ use crate::core::events::{
     CardKind, PlatformCommand, PlatformEvent, PlaybackState, UiAction,
 };
 use crate::core::state::{
-    NotchCore, StateEffects, TransientAlert, UiSnapshot, TOP_PADDING,
+    NotchCore, StateEffects, TransientAlert, UiSnapshot, CANVAS_HEIGHT, CANVAS_WIDTH, TOP_PADDING,
 };
 use crate::platform::audio_devices::{set_default_audio_endpoint, AudioDeviceMonitor};
 use crate::platform::audio_loopback::AudioLoopbackMonitor;
@@ -238,7 +238,7 @@ impl<'a> AppState<'a> {
     }
 
     fn sync_sysmon(&mut self) {
-        let should_run = self.core.is_sysmon_active();
+        let should_run = self.core.config.modules.system_monitor && self.core.is_visible();
         if should_run && !self.sysmon_sampling {
             self.sysmon_sampling = true;
             let sample = self.sysmon.sample();
@@ -259,16 +259,15 @@ impl<'a> AppState<'a> {
             }
         }
         let scale = self.core.dpi_scale.max(1.0);
-        let cw = self.core.canvas_width();
-        let pill = pill_rect_from_snapshot(snapshot, cw, TOP_PADDING);
-        let bubble = bubble_rect_from_snapshot(snapshot, cw, TOP_PADDING);
+        let pill = pill_rect_from_snapshot(snapshot, CANVAS_WIDTH, TOP_PADDING);
+        let bubble = bubble_rect_from_snapshot(snapshot, CANVAS_WIDTH, TOP_PADDING);
         let to_phys = |r: PillRect| {
             (
-                (r.x * scale).floor() as i32,
-                (r.y * scale).floor() as i32,
-                ((r.x + r.width) * scale).ceil() as i32,
-                ((r.y + r.height) * scale).ceil() as i32,
-                (r.radius * 2.0 * scale).round().max(1.0) as i32,
+                (r.x * scale).floor() as i32 - 4,
+                (r.y * scale).floor() as i32 - 4,
+                ((r.x + r.width) * scale).ceil() as i32 + 4,
+                ((r.y + r.height) * scale).ceil() as i32 + 4,
+                ((r.radius * scale).round() * 2.0 + 8.0).max(2.0) as i32,
             )
         };
         self.window
@@ -368,9 +367,6 @@ impl<'a> AppState<'a> {
             weather: self.core.weather.clone(),
             dashboard_status_mode: self.core.dashboard_status_mode,
             seek_bar_hover_t: self.seek_bar_hover_t,
-            size: self.core.config.size,
-            preset: crate::core::theme::ThemePreset::from_name(&self.core.config.theme.preset),
-            canvas_width: self.core.canvas_width(),
         }
     }
 
@@ -457,11 +453,8 @@ impl<'a> AppState<'a> {
                 PlatformCommand::LaunchLink(link) => {
                     let _ = launch_browser_link(&link);
                 }
-                PlatformCommand::SaveConfigLinks | PlatformCommand::SaveConfig => {
+                PlatformCommand::SaveConfigLinks => {
                     save_config_to_disk(&self.config_path, &self.core.config);
-                }
-                PlatformCommand::SyncWindowCanvasSize => {
-                    self.sync_monitor_layout();
                 }
                 PlatformCommand::RefreshWeather => {
                     self.spawn_weather_refresh();
@@ -524,8 +517,8 @@ impl<'a> AppState<'a> {
         };
         let (x, y, phys_w, phys_h, scale) = compute_notch_window_rect(
             &monitor,
-            self.core.canvas_width(),
-            self.core.canvas_height(),
+            CANVAS_WIDTH,
+            CANVAS_HEIGHT,
             self.core.config.general.top_margin,
         );
         self.core.dpi = monitor.dpi.max(96) as f32;
@@ -650,8 +643,7 @@ impl<'a> AppState<'a> {
             mass: new_cfg.physics.mass,
         };
         let monitor_changed = new_cfg.general.monitor != self.core.config.general.monitor
-            || new_cfg.general.top_margin != self.core.config.general.top_margin
-            || new_cfg.size != self.core.config.size;
+            || new_cfg.general.top_margin != self.core.config.general.top_margin;
         let weather_changed = new_cfg.dashboard != self.core.config.dashboard;
         let hotkey_changed =
             new_cfg.general.toggle_hotkey != self.core.config.general.toggle_hotkey;
@@ -690,9 +682,8 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 }
                 let (lx, ly) = self.to_logical(x, y);
                 let snapshot = self.make_snapshot();
-                let cw = self.core.canvas_width();
-                let pill = pill_rect_from_snapshot(&snapshot, cw, TOP_PADDING);
-                let bubble = bubble_rect_from_snapshot(&snapshot, cw, TOP_PADDING);
+                let pill = pill_rect_from_snapshot(&snapshot, CANVAS_WIDTH, TOP_PADDING);
+                let bubble = bubble_rect_from_snapshot(&snapshot, CANVAS_WIDTH, TOP_PADDING);
                 let hit = hit_test_island(lx, ly, pill, bubble);
                 let in_drop_approach = self.core.config.modules.file_shelf
                     && is_primary_mouse_button_down()
@@ -759,9 +750,8 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 }
                 let (lx, ly) = self.to_logical(x, y);
                 let snapshot = self.make_snapshot();
-                let cw = self.core.canvas_width();
-                let pill = pill_rect_from_snapshot(&snapshot, cw, TOP_PADDING);
-                let bubble = bubble_rect_from_snapshot(&snapshot, cw, TOP_PADDING);
+                let pill = pill_rect_from_snapshot(&snapshot, CANVAS_WIDTH, TOP_PADDING);
+                let bubble = bubble_rect_from_snapshot(&snapshot, CANVAS_WIDTH, TOP_PADDING);
                 if hit_test_island(lx, ly, pill, bubble) != IslandHit::Outside {
                     self.dispatch_action(UiAction::VolumeScrollDelta(delta));
                 }
@@ -794,8 +784,8 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 let scale = (dpi.max(96) as f32) / 96.0;
                 self.core.dpi = dpi.max(96) as f32;
                 self.core.dpi_scale = scale;
-                let phys_w = (self.core.canvas_width() * scale).round().max(1.0) as i32;
-                let phys_h = (self.core.canvas_height() * scale).round().max(1.0) as i32;
+                let phys_w = (CANVAS_WIDTH * scale).round().max(1.0) as i32;
+                let phys_h = (CANVAS_HEIGHT * scale).round().max(1.0) as i32;
                 self.window.reposition(rect_x, rect_y, phys_w, phys_h);
                 let _ = self
                     .renderer
@@ -1004,10 +994,13 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 self.execute_commands(cmds);
             }
             PlatformEvent::SysMonTick => {
-                if self.core.is_sysmon_active() {
+                if self.core.config.modules.system_monitor && self.core.is_visible() {
                     let sample = self.sysmon.sample();
                     self.core.apply_sysmon_sample(sample, Instant::now());
-                    self.render_if_visible();
+                    // Zero-render rule: only redraw when Stats is actively visible on screen.
+                    if self.core.is_sysmon_active() {
+                        self.render_if_visible();
+                    }
                 } else {
                     self.sync_sysmon();
                 }
@@ -1210,9 +1203,8 @@ impl<'a> NotchAppHandler for AppState<'a> {
         }
         let (lx, ly) = self.to_logical(x, y);
         let snapshot = self.make_snapshot();
-        let cw = self.core.canvas_width();
-        let pill = pill_rect_from_snapshot(&snapshot, cw, TOP_PADDING);
-        let bubble = bubble_rect_from_snapshot(&snapshot, cw, TOP_PADDING);
+        let pill = pill_rect_from_snapshot(&snapshot, CANVAS_WIDTH, TOP_PADDING);
+        let bubble = bubble_rect_from_snapshot(&snapshot, CANVAS_WIDTH, TOP_PADDING);
         hit_test_island(lx, ly, pill, bubble) != IslandHit::Outside
     }
 
@@ -1248,8 +1240,8 @@ fn main() -> Result<()> {
         .expect("at least one display monitor must be available");
     let (win_x, win_y, phys_w, phys_h, scale) = compute_notch_window_rect(
         &monitor,
-        core.canvas_width(),
-        core.canvas_height(),
+        CANVAS_WIDTH,
+        CANVAS_HEIGHT,
         core.config.general.top_margin,
     );
     core.dpi = monitor.dpi.max(96) as f32;
@@ -1297,9 +1289,6 @@ fn main() -> Result<()> {
         calendar_today: core.calendar_today,
         calendar_view: core.calendar_view,
         weather: core.weather.clone(),
-        size: core.config.size,
-        preset: crate::core::theme::ThemePreset::from_name(&core.config.theme.preset),
-        canvas_width: core.canvas_width(),
         ..UiSnapshot::default()
     };
     renderer.render(&initial_snapshot, &core.theme, &mut hits)?;
@@ -1326,6 +1315,7 @@ fn main() -> Result<()> {
         bg_rx,
     };
     app.sync_window_rgn(&initial_snapshot, false);
+    app.sync_sysmon();
     app.spawn_weather_refresh();
     window.sync_weather_timer(true);
 
