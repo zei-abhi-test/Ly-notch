@@ -9,11 +9,11 @@ use crate::core::events::{
     AudioOutputDevice, CardKind, MediaControlAction, MediaTrack, NotificationPill, PlatformCommand,
     PlatformEvent, PlaybackState, UiAction,
 };
-use crate::core::shelf::FileShelf;
+use crate::core::shelf::{FileShelf, ShelfItemKind};
 use crate::core::sysmon::{SysMonSample, SysMonSnapshot, SysMonState};
 use crate::core::timer::{FocusTimer, TimerMode, TimerStatus};
 
-pub const VISUALIZER_BARS: usize = 16;
+pub const VISUALIZER_BARS: usize = 18;
 const MAX_QUEUED_ALERTS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -78,6 +78,7 @@ pub struct MediaState {
     pub position_ratio: f32,
     pub position_ms: u64,
     pub duration_ms: u64,
+    pub timeline_updated_at: Option<Instant>,
     pub session_count: usize,
     pub active_session_index: usize,
     pub source_app: String,
@@ -92,6 +93,7 @@ impl Default for MediaState {
             position_ratio: 0.0,
             position_ms: 0,
             duration_ms: 0,
+            timeline_updated_at: None,
             session_count: 0,
             active_session_index: 0,
             source_app: String::new(),
@@ -100,12 +102,37 @@ impl Default for MediaState {
 }
 
 impl MediaState {
-    pub fn formatted_times(&self) -> (String, String) {
+    pub fn is_extrapolating(&self) -> bool {
+        self.playback == PlaybackState::Playing && self.duration_ms > 0
+    }
+
+    pub fn live_position_ms(&self, now: Instant) -> u64 {
+        if self.duration_ms == 0 {
+            return 0;
+        }
+        let extra = if self.playback == PlaybackState::Playing {
+            self.timeline_updated_at
+                .map(|t| now.saturating_duration_since(t).as_millis() as u64)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        (self.position_ms.saturating_add(extra)).min(self.duration_ms)
+    }
+
+    pub fn live_position_ratio(&self, now: Instant) -> f32 {
+        if self.duration_ms == 0 {
+            return 0.0;
+        }
+        (self.live_position_ms(now) as f64 / self.duration_ms as f64).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn formatted_times_live(&self, now: Instant) -> (String, String) {
         if self.duration_ms == 0 {
             return (String::new(), String::new());
         }
         (
-            format_mm_ss(self.position_ms),
+            format_mm_ss(self.live_position_ms(now)),
             format_mm_ss(self.duration_ms),
         )
     }
@@ -201,10 +228,22 @@ pub struct TimerSnapshot {
     pub formatted: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShelfItemPreview {
+    pub id: u64,
+    pub kind_tag: &'static str,
+    pub title: String,
+    pub subtitle: String,
+    pub is_file: bool,
+    pub bmp_bytes: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ShelfSnapshot {
-    pub labels: Vec<String>,
+    pub items: Vec<ShelfItemPreview>,
     pub drag_hovering: bool,
+    pub auto_capture: bool,
+    pub copied_flash_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -400,7 +439,7 @@ impl NotchCore {
         if self.config.modules.ipc && !self.activities.is_empty() {
             cards.push(CardKind::Activity);
         }
-        if self.config.modules.file_shelf && (!self.shelf.is_empty() || self.shelf.drag_hovering) {
+        if self.config.modules.file_shelf {
             cards.push(CardKind::Shelf);
         }
         if cards.is_empty() {
@@ -875,18 +914,42 @@ impl NotchCore {
                 cmds.push(PlatformCommand::RenderNow);
             }
             UiAction::ShelfStartDragOut(maybe_idx) => {
-                let paths = match maybe_idx {
+                let paths: Vec<std::path::PathBuf> = match maybe_idx {
                     Some(idx) => self
                         .shelf
                         .items
                         .get(idx)
-                        .cloned()
+                        .and_then(|item| match &item.kind {
+                            ShelfItemKind::File { path, .. } => Some(path.clone()),
+                            _ => None,
+                        })
                         .into_iter()
-                        .collect::<Vec<_>>(),
-                    None => self.shelf.items.clone(),
+                        .collect(),
+                    None => self.shelf.file_paths(),
                 };
                 if !paths.is_empty() {
                     cmds.push(PlatformCommand::StartShelfDragOut(paths));
+                }
+            }
+            UiAction::ShelfToggleAutoCapture => {
+                self.shelf.auto_capture = !self.shelf.auto_capture;
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::ShelfRecallItem(idx) => {
+                if let Some(item) = self.shelf.items.get(idx).cloned() {
+                    match &item.kind {
+                        ShelfItemKind::File { path, .. } => {
+                            cmds.push(PlatformCommand::OpenShelfFile(path.clone()));
+                        }
+                        ShelfItemKind::Image { .. }
+                        | ShelfItemKind::Link { .. }
+                        | ShelfItemKind::Text { .. } => {
+                            self.shelf.copied_flash_id = Some(item.id);
+                            cmds.push(PlatformCommand::CopyShelfItem(item));
+                            cmds.push(PlatformCommand::ScheduleShelfFlashTimer(1400));
+                            cmds.push(PlatformCommand::RenderNow);
+                        }
+                    }
                 }
             }
             UiAction::ActivityDismiss => {
@@ -990,44 +1053,67 @@ impl NotchCore {
             self.media.position_ms = 0;
             self.media.duration_ms = 0;
             self.media.position_ratio = 0.0;
+            self.media.timeline_updated_at = None;
         }
         self.media.track = track;
         self.media.art_revision = self.media.art_revision.wrapping_add(1);
         true
     }
 
-    pub fn apply_playback(&mut self, playback: PlaybackState) -> bool {
+    pub fn apply_playback(&mut self, playback: PlaybackState, now: Instant) -> bool {
         if self.media.playback == playback {
             return false;
         }
+        if playback != PlaybackState::Playing && self.media.playback == PlaybackState::Playing {
+            self.media.position_ms = self.media.live_position_ms(now);
+            self.media.position_ratio = self.media.live_position_ratio(now);
+        }
+        self.media.timeline_updated_at = Some(now);
         self.media.playback = playback;
         true
     }
 
-    pub fn apply_media_timeline(&mut self, position_ms: u64, duration_ms: u64) -> bool {
+    pub fn apply_media_timeline(
+        &mut self,
+        position_ms: u64,
+        duration_ms: u64,
+        now: Instant,
+    ) -> bool {
         let ratio = if duration_ms > 0 {
             ((position_ms.min(duration_ms)) as f64 / duration_ms as f64) as f32
         } else {
             0.0
         };
-        if self.media.position_ms == position_ms
+        let clamped_pos = position_ms.min(duration_ms);
+        let unchanged = self.media.position_ms == clamped_pos
             && self.media.duration_ms == duration_ms
-            && (self.media.position_ratio - ratio).abs() < 0.001
-        {
-            return false;
-        }
-        self.media.position_ms = position_ms.min(duration_ms);
+            && (self.media.position_ratio - ratio).abs() < 0.001;
+        self.media.position_ms = clamped_pos;
         self.media.duration_ms = duration_ms;
         self.media.position_ratio = ratio.clamp(0.0, 1.0);
-        true
+        self.media.timeline_updated_at = Some(now);
+        !unchanged
     }
 
-    pub fn tick_media_second(&mut self) -> bool {
+    pub fn tick_media_second(&mut self, now: Instant) -> bool {
         if self.media.playback != PlaybackState::Playing || self.media.duration_ms == 0 {
             return false;
         }
-        let next = (self.media.position_ms + 1000).min(self.media.duration_ms);
-        self.apply_media_timeline(next, self.media.duration_ms)
+        let next = self.media.live_position_ms(now);
+        self.apply_media_timeline(next, self.media.duration_ms, now)
+    }
+
+    pub fn apply_clipboard_captured(&mut self, entries: Vec<ShelfItemKind>) -> usize {
+        if !self.config.modules.file_shelf || !self.shelf.auto_capture {
+            return 0;
+        }
+        let mut added = 0;
+        for kind in entries {
+            if self.shelf.push_item(kind) {
+                added += 1;
+            }
+        }
+        added
     }
 
     pub fn apply_media_sessions(
@@ -1170,8 +1256,25 @@ impl NotchCore {
 
     pub fn shelf_snapshot(&self) -> ShelfSnapshot {
         ShelfSnapshot {
-            labels: self.shelf.item_labels(),
+            items: self
+                .shelf
+                .items
+                .iter()
+                .map(|item| ShelfItemPreview {
+                    id: item.id,
+                    kind_tag: item.kind.kind_tag(),
+                    title: item.kind.title(),
+                    subtitle: item.kind.subtitle(),
+                    is_file: matches!(item.kind, ShelfItemKind::File { .. }),
+                    bmp_bytes: match &item.kind {
+                        ShelfItemKind::Image { bmp_bytes, .. } => Some(bmp_bytes.clone()),
+                        _ => None,
+                    },
+                })
+                .collect(),
             drag_hovering: self.shelf.drag_hovering,
+            auto_capture: self.shelf.auto_capture,
+            copied_flash_id: self.shelf.copied_flash_id,
         }
     }
 
@@ -1321,7 +1424,7 @@ mod tests {
             album_art: None,
             source_app: "Spotify".into(),
         }));
-        core.apply_playback(PlaybackState::Paused);
+        core.apply_playback(PlaybackState::Paused, t0);
 
         assert!(core.available_cards().contains(&CardKind::Timer));
         let cmds = core.handle_action(UiAction::SelectCard(CardKind::Timer), t0);
@@ -1348,7 +1451,7 @@ mod tests {
             album_art: None,
             source_app: "Spotify".into(),
         }));
-        core.apply_playback(PlaybackState::Playing);
+        core.apply_playback(PlaybackState::Playing, t0);
         core.handle_action(UiAction::TimerSetPreset(5), t0);
         // Active card was set to Timer; primary = Timer, secondary = Media
         assert_eq!(
@@ -1405,12 +1508,15 @@ mod tests {
             album_art: None,
             source_app: "Spotify".into(),
         }));
-        core.apply_playback(PlaybackState::Playing);
-        core.apply_media_timeline(30_000, 120_000);
+        core.apply_playback(PlaybackState::Playing, t0);
+        core.apply_media_timeline(30_000, 120_000, t0);
         assert!((core.media.position_ratio - 0.25).abs() < 0.001);
 
-        assert!(core.tick_media_second());
+        assert!(core.tick_media_second(t0 + Duration::from_secs(1)));
         assert_eq!(core.media.position_ms, 31_000);
+
+        let live_half = core.media.live_position_ms(t0 + Duration::from_millis(1500));
+        assert_eq!(live_half, 31_500);
 
         let cmds = core.handle_action(UiAction::MediaSeekRatio(0.5), t0);
         assert_eq!(core.media.position_ms, 60_000);
@@ -1480,11 +1586,12 @@ mod tests {
             std::path::PathBuf::from(r"C:\b.txt"),
         ]);
 
+        // Index 0 is newest ("b.txt"), index 1 is "a.txt"
         let single = core.handle_action(UiAction::ShelfStartDragOut(Some(1)), t0);
         assert_eq!(
             single,
             vec![PlatformCommand::StartShelfDragOut(vec![std::path::PathBuf::from(
-                r"C:\b.txt"
+                r"C:\a.txt"
             )])]
         );
 
@@ -1492,9 +1599,15 @@ mod tests {
         assert_eq!(
             all,
             vec![PlatformCommand::StartShelfDragOut(vec![
-                std::path::PathBuf::from(r"C:\a.txt"),
                 std::path::PathBuf::from(r"C:\b.txt"),
+                std::path::PathBuf::from(r"C:\a.txt"),
             ])]
         );
+
+        core.apply_clipboard_captured(vec![ShelfItemKind::Text {
+            text: "hello clip".into(),
+        }]);
+        let recall = core.handle_action(UiAction::ShelfRecallItem(0), t0);
+        assert!(matches!(recall[0], PlatformCommand::CopyShelfItem(_)));
     }
 }
