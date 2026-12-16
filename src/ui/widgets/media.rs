@@ -87,8 +87,9 @@ impl AudioVisualizer {
             return self.is_active();
         }
         let dt = dt.min(0.033);
-        let attack = 1.0 - (-24.0 * dt).exp();
-        let decay = 1.0 - (-10.0 * dt).exp();
+        let scale = dt * 60.0;
+        let attack = 1.0 - (1.0 - 0.36_f32).powf(scale);
+        let decay = 1.0 - (1.0 - 0.14_f32).powf(scale);
 
         for (bar, &target) in self.bars.iter_mut().zip(self.targets.iter()) {
             let goal = if self.active { target } else { 0.0 };
