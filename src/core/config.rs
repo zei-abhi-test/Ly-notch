@@ -1,6 +1,6 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::core::theme::{RgbaColor, ThemeConfig, ThemePreset};
+use crate::core::theme::{RgbaColor, ThemeConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MonitorSelection {
@@ -167,7 +167,6 @@ impl Default for PhysicsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ThemeToml {
-    pub preset: String,
     pub background: Option<String>,
     pub card_surface: Option<String>,
     pub surface: Option<String>,
@@ -175,14 +174,11 @@ pub struct ThemeToml {
     pub text: Option<String>,
     pub text_muted: Option<String>,
     pub accent: Option<String>,
-    pub corner_radius_idle: f32,
-    pub corner_radius_expanded: f32,
 }
 
 impl Default for ThemeToml {
     fn default() -> Self {
         Self {
-            preset: "obsidian".to_string(),
             background: None,
             card_surface: None,
             surface: None,
@@ -190,34 +186,29 @@ impl Default for ThemeToml {
             text: None,
             text_muted: None,
             accent: None,
-            corner_radius_idle: 16.0,
-            corner_radius_expanded: 26.0,
         }
     }
 }
 
 impl ThemeToml {
     pub fn to_theme_config(&self) -> ThemeConfig {
-        let base = ThemePreset::from_name(&self.preset).to_theme_config();
-        let bg = self
-            .background
-            .as_deref()
-            .and_then(parse_hex_color)
-            .unwrap_or(base.background);
-        let surf = self
-            .surface
-            .as_deref()
-            .and_then(parse_hex_color)
-            .unwrap_or(base.surface);
-        let card = self
-            .card_surface
-            .as_deref()
-            .and_then(parse_hex_color)
-            .unwrap_or(base.card_surface);
+        let base = ThemeConfig::default();
         ThemeConfig {
-            background: bg,
-            card_surface: card,
-            surface: surf,
+            background: self
+                .background
+                .as_deref()
+                .and_then(parse_hex_color)
+                .unwrap_or(base.background),
+            card_surface: self
+                .card_surface
+                .as_deref()
+                .and_then(parse_hex_color)
+                .unwrap_or(base.card_surface),
+            surface: self
+                .surface
+                .as_deref()
+                .and_then(parse_hex_color)
+                .unwrap_or(base.surface),
             border: self
                 .border
                 .as_deref()
@@ -238,30 +229,8 @@ impl ThemeToml {
                 .as_deref()
                 .and_then(parse_hex_color)
                 .unwrap_or(base.accent),
-            corner_radius_idle: self.corner_radius_idle.max(0.0),
-            corner_radius_expanded: self.corner_radius_expanded.max(0.0),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct SizeConfig {
-    pub compact_width: f32,
-    pub compact_height: f32,
-    pub dashboard_width: f32,
-    pub dashboard_height: f32,
-    pub ui_scale: f32,
-}
-
-impl Default for SizeConfig {
-    fn default() -> Self {
-        Self {
-            compact_width: 152.0,
-            compact_height: 32.0,
-            dashboard_width: 580.0,
-            dashboard_height: 280.0,
-            ui_scale: 1.0,
+            corner_radius_idle: base.corner_radius_idle,
+            corner_radius_expanded: base.corner_radius_expanded,
         }
     }
 }
@@ -365,7 +334,6 @@ pub struct NotchConfig {
     pub general: GeneralConfig,
     pub physics: PhysicsConfig,
     pub theme: ThemeToml,
-    pub size: SizeConfig,
     pub dashboard: DashboardConfig,
     pub modules: ModulesConfig,
     pub script_modules: Vec<ScriptModuleConfig>,

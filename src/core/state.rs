@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::core::activities::{
     ActivityQueue, ActivityStatus, LiveActivityPayload, ScriptOutputPayload,
 };
 use crate::core::calendar::{CalendarDate, CalendarView};
-use crate::core::config::{parse_hex_color, LinkShortcutConfig, NotchConfig, SizeConfig};
+use crate::core::config::{parse_hex_color, LinkShortcutConfig, NotchConfig};
 use crate::core::events::{
     AudioOutputDevice, CardKind, MediaControlAction, MediaTrack, PlatformCommand, PlatformEvent,
     PlaybackState, UiAction, WeatherData,
@@ -13,10 +14,21 @@ use crate::core::events::{
 pub use crate::core::popups::{PopupQueue, TransientAlert};
 use crate::core::shelf::{FileShelf, ShelfItemKind};
 use crate::core::sysmon::{SysMonSample, SysMonSnapshot, SysMonState};
-pub use crate::core::theme::{RgbaColor, ThemeConfig, ThemePreset, ACCENT_SWATCHES};
+pub use crate::core::theme::{RgbaColor, ThemeConfig};
 use crate::core::timer::{FocusTimer, TimerMode, TimerStatus};
 
 pub const VISUALIZER_BARS: usize = 18;
+pub const IDLE_PILL_WIDTH: f32 = 168.0;
+pub const IDLE_PILL_HEIGHT: f32 = 32.0;
+pub const IDLE_PILL_RADIUS: f32 = 16.0;
+pub const COMPACT_PILL_WIDTH: f32 = 248.0;
+pub const COMPACT_PILL_HEIGHT: f32 = 36.0;
+pub const COMPACT_PILL_RADIUS: f32 = 18.0;
+pub const EXPANDED_PANEL_WIDTH: f32 = 580.0;
+pub const EXPANDED_PANEL_HEIGHT: f32 = 268.0;
+pub const EXPANDED_PANEL_RADIUS: f32 = 24.0;
+pub const CANVAS_WIDTH: f32 = 664.0;
+pub const CANVAS_HEIGHT: f32 = 316.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PillTarget {
@@ -177,6 +189,7 @@ pub struct ShelfItemPreview {
     pub title: String,
     pub subtitle: String,
     pub is_file: bool,
+    pub file_path: Option<PathBuf>,
     pub bmp_bytes: Option<Vec<u8>>,
 }
 
@@ -243,18 +256,15 @@ pub struct UiSnapshot {
     pub weather: WeatherData,
     pub dashboard_status_mode: u8,
     pub seek_bar_hover_t: f32,
-    pub size: SizeConfig,
-    pub preset: ThemePreset,
-    pub canvas_width: f32,
 }
 
 impl Default for UiSnapshot {
     fn default() -> Self {
         let default_timer = FocusTimer::default();
         Self {
-            width: 148.0,
-            height: 32.0,
-            corner_radius: 16.0,
+            width: IDLE_PILL_WIDTH,
+            height: IDLE_PILL_HEIGHT,
+            corner_radius: IDLE_PILL_RADIUS,
             content_opacity: 0.0,
             offset_x: 0.0,
             offset_y: 0.0,
@@ -303,9 +313,6 @@ impl Default for UiSnapshot {
             weather: WeatherData::default(),
             dashboard_status_mode: 0,
             seek_bar_hover_t: 0.0,
-            size: SizeConfig::default(),
-            preset: ThemePreset::Obsidian,
-            canvas_width: 664.0,
         }
     }
 }
@@ -387,30 +394,6 @@ impl Default for NotchCore {
 }
 
 impl NotchCore {
-    pub fn scaled_compact_width(&self) -> f32 {
-        (self.config.size.compact_width * self.config.size.ui_scale).clamp(120.0, 260.0)
-    }
-
-    pub fn scaled_compact_height(&self) -> f32 {
-        (self.config.size.compact_height * self.config.size.ui_scale).clamp(26.0, 52.0)
-    }
-
-    pub fn scaled_dashboard_width(&self) -> f32 {
-        (self.config.size.dashboard_width * self.config.size.ui_scale).clamp(440.0, 860.0)
-    }
-
-    pub fn scaled_dashboard_height(&self) -> f32 {
-        (self.config.size.dashboard_height * self.config.size.ui_scale).clamp(220.0, 440.0)
-    }
-
-    pub fn canvas_width(&self) -> f32 {
-        (self.scaled_dashboard_width() + 84.0).clamp(540.0, 960.0)
-    }
-
-    pub fn canvas_height(&self) -> f32 {
-        (self.scaled_dashboard_height() + 48.0).clamp(260.0, 520.0)
-    }
-
     pub fn available_cards(&self) -> Vec<CardKind> {
         let mut cards = vec![CardKind::Dashboard];
         if self.config.modules.timer {
@@ -431,7 +414,6 @@ impl NotchCore {
         if self.config.modules.ipc && !self.activities.is_empty() {
             cards.push(CardKind::Activity);
         }
-        cards.push(CardKind::Theme);
         cards
     }
 
@@ -552,28 +534,19 @@ impl NotchCore {
                 progress: None,
                 accent: self.theme.accent,
             },
-            CardKind::Theme => SecondaryBubbleSnapshot {
-                kind: CardKind::Theme,
-                glyph: "★".to_string(),
-                progress: None,
-                accent: self.theme.accent,
-            },
         };
         Some(snap)
     }
 
     pub fn target(&self) -> PillTarget {
-        let idle_w = self.scaled_compact_width();
-        let idle_h = self.scaled_compact_height();
-
         if self.hidden_user {
             return PillTarget {
-                width: idle_w,
-                height: idle_h,
-                corner_radius: self.theme.corner_radius_idle,
+                width: IDLE_PILL_WIDTH,
+                height: IDLE_PILL_HEIGHT,
+                corner_radius: IDLE_PILL_RADIUS,
                 content_opacity: 0.0,
                 offset_x: 0.0,
-                offset_y: -(TOP_PADDING + idle_h + 18.0),
+                offset_y: -(TOP_PADDING + IDLE_PILL_HEIGHT + 18.0),
                 bubble_width: 0.0,
                 bubble_offset_x: 0.0,
                 bubble_opacity: 0.0,
@@ -582,9 +555,9 @@ impl NotchCore {
 
         if self.is_hidden_fullscreen() {
             return PillTarget {
-                width: idle_w,
-                height: idle_h,
-                corner_radius: self.theme.corner_radius_idle,
+                width: IDLE_PILL_WIDTH,
+                height: IDLE_PILL_HEIGHT,
+                corner_radius: IDLE_PILL_RADIUS,
                 content_opacity: 0.0,
                 offset_x: 0.0,
                 offset_y: 0.0,
@@ -595,26 +568,10 @@ impl NotchCore {
         }
 
         if self.hovered || self.shelf.drag_hovering {
-            let dash_w = self.scaled_dashboard_width();
-            let dash_h = self.scaled_dashboard_height();
-            let h = if self.shelf.drag_hovering {
-                (dash_h * 0.72).max(176.0)
-            } else {
-                match self.resolved_card() {
-                    CardKind::Dashboard => dash_h,
-                    CardKind::Theme => (dash_h * 0.80).clamp(198.0, 260.0),
-                    CardKind::SysMon | CardKind::Links | CardKind::Shelf => {
-                        (dash_h * 0.74).clamp(182.0, 240.0)
-                    }
-                    CardKind::Media | CardKind::Timer | CardKind::Audio | CardKind::Activity => {
-                        (dash_h * 0.64).clamp(160.0, 220.0)
-                    }
-                }
-            };
             return PillTarget {
-                width: dash_w,
-                height: h,
-                corner_radius: self.theme.corner_radius_expanded,
+                width: EXPANDED_PANEL_WIDTH,
+                height: EXPANDED_PANEL_HEIGHT,
+                corner_radius: EXPANDED_PANEL_RADIUS,
                 content_opacity: 1.0,
                 offset_x: 0.0,
                 offset_y: 0.0,
@@ -662,23 +619,23 @@ impl NotchCore {
         if let Some(p_kind) = primary {
             let (base_w, base_h, radius, opacity) = match p_kind {
                 CardKind::Activity => (264.0, 42.0, 21.0, 1.0),
-                CardKind::Timer => (202.0, 34.0, 17.0, 1.0),
-                CardKind::Media | CardKind::Dashboard => {
-                    let w = if self.media.playback == PlaybackState::Playing {
-                        (idle_w + 56.0).max(204.0)
-                    } else {
-                        (idle_w + 20.0).max(172.0)
-                    };
-                    (w, idle_h, idle_h * 0.5, 1.0)
-                }
-                CardKind::Shelf | CardKind::Audio | CardKind::SysMon | CardKind::Links | CardKind::Theme => {
-                    (180.0, 34.0, 17.0, 1.0)
-                }
+                CardKind::Timer
+                | CardKind::Media
+                | CardKind::Dashboard
+                | CardKind::Shelf
+                | CardKind::Audio
+                | CardKind::SysMon
+                | CardKind::Links => (
+                    COMPACT_PILL_WIDTH,
+                    COMPACT_PILL_HEIGHT,
+                    COMPACT_PILL_RADIUS,
+                    1.0,
+                ),
             };
 
             if secondary.is_some() {
                 let offset_x = -20.0;
-                let bubble_size = 34.0;
+                let bubble_size = 36.0;
                 let gap = 10.0;
                 let bubble_offset_x = offset_x + base_w * 0.5 + gap + bubble_size * 0.5;
                 return PillTarget {
@@ -709,9 +666,9 @@ impl NotchCore {
 
         if self.active_script_pill().is_some() {
             return PillTarget {
-                width: 220.0,
-                height: 34.0,
-                corner_radius: 17.0,
+                width: COMPACT_PILL_WIDTH,
+                height: COMPACT_PILL_HEIGHT,
+                corner_radius: COMPACT_PILL_RADIUS,
                 content_opacity: 1.0,
                 offset_x: 0.0,
                 offset_y: 0.0,
@@ -721,15 +678,10 @@ impl NotchCore {
             };
         }
 
-        let extra_w = if self.privacy.camera_active || self.privacy.mic_active {
-            16.0
-        } else {
-            0.0
-        };
         PillTarget {
-            width: idle_w + extra_w,
-            height: idle_h,
-            corner_radius: self.theme.corner_radius_idle,
+            width: IDLE_PILL_WIDTH,
+            height: IDLE_PILL_HEIGHT,
+            corner_radius: IDLE_PILL_RADIUS,
             content_opacity: 0.0,
             offset_x: 0.0,
             offset_y: 0.0,
@@ -1054,57 +1006,6 @@ impl NotchCore {
                 self.dashboard_status_mode = (self.dashboard_status_mode + 1) % 3;
                 cmds.push(PlatformCommand::RenderNow);
             }
-            UiAction::ThemeSetPreset(preset) => {
-                self.config.theme.preset = preset.id().to_string();
-                self.config.theme.background = None;
-                self.config.theme.card_surface = None;
-                self.config.theme.surface = None;
-                self.config.theme.border = None;
-                self.config.theme.text = None;
-                self.config.theme.text_muted = None;
-                self.config.theme.accent = None;
-                self.theme = self.config.theme.to_theme_config();
-                cmds.push(PlatformCommand::SaveConfig);
-                cmds.push(PlatformCommand::RenderNow);
-            }
-            UiAction::ThemeSetAccent(idx) => {
-                if let Some(hex) = ACCENT_SWATCHES.get(idx) {
-                    self.config.theme.accent = Some((*hex).to_string());
-                    self.theme = self.config.theme.to_theme_config();
-                    cmds.push(PlatformCommand::SaveConfig);
-                    cmds.push(PlatformCommand::RenderNow);
-                }
-            }
-            UiAction::ThemeAdjustWidth(delta) => {
-                self.config.size.dashboard_width =
-                    (self.config.size.dashboard_width + delta).clamp(480.0, 760.0);
-                cmds.push(PlatformCommand::SyncWindowCanvasSize);
-                cmds.push(PlatformCommand::SaveConfig);
-                cmds.push(PlatformCommand::RenderNow);
-            }
-            UiAction::ThemeAdjustHeight(delta) => {
-                self.config.size.dashboard_height =
-                    (self.config.size.dashboard_height + delta).clamp(240.0, 380.0);
-                cmds.push(PlatformCommand::SyncWindowCanvasSize);
-                cmds.push(PlatformCommand::SaveConfig);
-                cmds.push(PlatformCommand::RenderNow);
-            }
-            UiAction::ThemeAdjustScale(delta) => {
-                self.config.size.ui_scale =
-                    ((self.config.size.ui_scale + delta) * 20.0).round() / 20.0;
-                self.config.size.ui_scale = self.config.size.ui_scale.clamp(0.80, 1.35);
-                cmds.push(PlatformCommand::SyncWindowCanvasSize);
-                cmds.push(PlatformCommand::SaveConfig);
-                cmds.push(PlatformCommand::RenderNow);
-            }
-            UiAction::ThemeResetDefaults => {
-                self.config.theme = Default::default();
-                self.config.size = SizeConfig::default();
-                self.theme = self.config.theme.to_theme_config();
-                cmds.push(PlatformCommand::SyncWindowCanvasSize);
-                cmds.push(PlatformCommand::SaveConfig);
-                cmds.push(PlatformCommand::RenderNow);
-            }
         }
         cmds
     }
@@ -1404,6 +1305,10 @@ impl NotchCore {
                     title: item.kind.title(),
                     subtitle: item.kind.subtitle(),
                     is_file: matches!(item.kind, ShelfItemKind::File { .. }),
+                    file_path: match &item.kind {
+                        ShelfItemKind::File { path, .. } => Some(path.clone()),
+                        _ => None,
+                    },
                     bmp_bytes: match &item.kind {
                         ShelfItemKind::Image { bmp_bytes, .. } => Some(bmp_bytes.clone()),
                         _ => None,
@@ -1788,17 +1693,35 @@ mod tests {
     }
 
     #[test]
-    fn theme_preset_and_size_adjustments_scale_canvas() {
+    fn fixed_standardized_sizes_prevent_tab_resize_jumps() {
         let t0 = Instant::now();
         let mut core = NotchCore::default();
-        let base_w = core.canvas_width();
-        let cmds = core.handle_action(UiAction::ThemeSetPreset(ThemePreset::Nord), t0);
-        assert!(cmds.contains(&PlatformCommand::SaveConfig));
-        assert_eq!(core.theme.background, ThemePreset::Nord.to_theme_config().background);
 
-        let size_cmds = core.handle_action(UiAction::ThemeAdjustWidth(40.0), t0);
-        assert!(size_cmds.contains(&PlatformCommand::SyncWindowCanvasSize));
-        assert!(core.canvas_width() > base_w);
+        // Idle target = 168 x 32, r = 16
+        let idle = core.target();
+        assert_eq!((idle.width, idle.height, idle.corner_radius), (168.0, 32.0, 16.0));
+
+        // Compact active target = 248 x 36, r = 18
+        core.apply_media_metadata(Some(MediaTrack {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album_art: None,
+            source_app: "Spotify".into(),
+        }));
+        core.apply_playback(PlaybackState::Playing, t0);
+        let compact = core.target();
+        assert_eq!(
+            (compact.width, compact.height, compact.corner_radius),
+            (248.0, 36.0, 18.0)
+        );
+
+        // Expanded panel across ALL tabs stays fixed 580 x 268, r = 24
+        let _ = core.apply_hover(true);
+        for card in core.available_cards() {
+            let _ = core.handle_action(UiAction::SelectCard(card), t0);
+            let exp = core.target();
+            assert_eq!((exp.width, exp.height, exp.corner_radius), (580.0, 268.0, 24.0));
+        }
     }
 
     #[test]

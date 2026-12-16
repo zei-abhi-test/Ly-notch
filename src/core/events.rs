@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use crate::core::activities::{LiveActivityPayload, ScriptOutputPayload};
 use crate::core::config::LinkShortcutConfig;
 use crate::core::shelf::ShelfItem;
-use crate::core::theme::ThemePreset;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackState {
@@ -69,7 +68,6 @@ pub enum CardKind {
     Links,
     Activity,
     Shelf,
-    Theme,
 }
 
 impl CardKind {
@@ -83,7 +81,6 @@ impl CardKind {
             "links" => Some(Self::Links),
             "live" | "activity" => Some(Self::Activity),
             "shelf" | "file_shelf" => Some(Self::Shelf),
-            "theme" | "customize" => Some(Self::Theme),
             _ => None,
         }
     }
@@ -132,12 +129,6 @@ pub enum UiAction {
     CalendarNextMonth,
     WeatherRefresh,
     DashboardCycleStatus,
-    ThemeSetPreset(ThemePreset),
-    ThemeSetAccent(usize),
-    ThemeAdjustWidth(f32),
-    ThemeAdjustHeight(f32),
-    ThemeAdjustScale(f32),
-    ThemeResetDefaults,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,8 +150,6 @@ pub enum PlatformCommand {
     ToggleMicMute,
     LaunchLink(LinkShortcutConfig),
     SaveConfigLinks,
-    SaveConfig,
-    SyncWindowCanvasSize,
     RefreshWeather,
     OpenAddLinkDialog,
     DismissNotification(u32),
