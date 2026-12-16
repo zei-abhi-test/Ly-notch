@@ -30,7 +30,7 @@ use crate::platform::config_watcher::{
     save_config_to_disk, save_todos_to_disk, ConfigWatcher,
 };
 use crate::platform::display::{
-    compute_notch_window_rect, enable_per_monitor_dpi_v2, select_target_monitor,
+    compute_notch_window_rect, dpi_for_window, enable_per_monitor_dpi_v2, select_target_monitor,
 };
 use crate::platform::drop_shelf::{
     is_primary_mouse_button_down, start_drag_out, DropShelfTarget,
@@ -45,6 +45,7 @@ use crate::platform::notifications::{
     activate_notification_app, open_windows_notification_settings, NotificationAccessState,
     NotificationMonitor,
 };
+use crate::platform::os_caps::OsCaps;
 use crate::platform::privacy::PrivacyMonitor;
 use crate::platform::scripts::ScriptRunner;
 use crate::platform::sysmon::SysMonCollector;
@@ -55,7 +56,7 @@ use crate::platform::volume_osd::VolumeOsdMonitor;
 use crate::platform::weather::spawn_weather_fetch;
 use crate::platform::window::{run_event_loop, NotchAppHandler, NotchWindow};
 use crate::ui::geometry::{
-    bubble_rect_from_snapshot, hit_test_island, pill_rect_from_snapshot, IslandHit, PillRect,
+    bubble_rect_from_snapshot, hit_test_island, pill_rect_from_snapshot, IslandHit,
 };
 use crate::ui::hit_test::{ControlId, CursorKind, HitRegistry, ScrollTarget};
 use crate::ui::renderer::Renderer;
@@ -99,7 +100,12 @@ struct ModuleHandles {
 }
 
 impl ModuleHandles {
-    fn init_enabled(cfg: &NotchConfig, hwnd: HWND, tx: &Sender<PlatformEvent>) -> Self {
+    fn init_enabled(
+        cfg: &NotchConfig,
+        hwnd: HWND,
+        tx: &Sender<PlatformEvent>,
+        is_windows_11: bool,
+    ) -> Self {
         if cfg.modules.system_osd {
             let _ = set_keyboard_raw_input(hwnd, true);
         }
@@ -128,7 +134,7 @@ impl ModuleHandles {
             audio_mixer: cfg
                 .modules
                 .system_osd
-                .then(|| AudioMixerManager::start(hwnd, tx.clone()).ok())
+                .then(|| AudioMixerManager::start(hwnd, tx.clone(), is_windows_11).ok())
                 .flatten(),
             system_osd: cfg
                 .modules
@@ -191,6 +197,7 @@ struct AppState<'a> {
     window: &'a NotchWindow,
     fullscreen_watcher: &'a FullscreenWatcher,
     modules: ModuleHandles,
+    os_caps: OsCaps,
     config_path: PathBuf,
     todos_path: PathBuf,
     start_instant: Instant,
@@ -315,32 +322,6 @@ impl<'a> AppState<'a> {
         }
     }
 
-    fn sync_window_rgn(&self, snapshot: &UiSnapshot, allow_drop_halo: bool) {
-        if self.springs.any_active()
-            || allow_drop_halo
-            || self.core.hovered
-            || self.core.shelf.drag_hovering
-        {
-            // Never shrink SetWindowRgn mid-animation or while expanded; click-through handles transparency dynamically.
-            self.window.sync_hit_region(None);
-            return;
-        }
-        let scale = self.core.dpi_scale.max(1.0);
-        let pill = pill_rect_from_snapshot(snapshot, CANVAS_WIDTH, TOP_PADDING);
-        let bubble = bubble_rect_from_snapshot(snapshot, CANVAS_WIDTH, TOP_PADDING);
-        let to_phys = |r: PillRect| {
-            (
-                (r.x * scale).floor() as i32 - 6,
-                (r.y * scale).floor() as i32 - 6,
-                ((r.x + r.width) * scale).ceil() as i32 + 6,
-                ((r.y + r.height) * scale).ceil() as i32 + 6,
-                ((r.radius * scale).round() * 2.0 + 12.0).max(2.0) as i32,
-            )
-        };
-        self.window
-            .sync_hit_region(Some((to_phys(pill), bubble.map(to_phys))));
-    }
-
     fn suspend_idle_work(&mut self) {
         self.window.set_visible(false);
         self.hwnd_hidden = true;
@@ -450,7 +431,6 @@ impl<'a> AppState<'a> {
     fn render_if_visible(&mut self) {
         if self.core.is_visible() {
             let snapshot = self.make_snapshot();
-            self.sync_window_rgn(&snapshot, false);
             let _ = self
                 .renderer
                 .render(&snapshot, &self.core.theme, &mut self.hits);
@@ -537,7 +517,7 @@ impl<'a> AppState<'a> {
                     open_add_todo_dialog(
                         self.window.hwnd,
                         self.bg_tx.clone(),
-                        self.core.config.general.hide_from_capture,
+                        self.is_capture_excluded(),
                     );
                 }
                 PlatformCommand::SaveTodosDisk => {
@@ -574,7 +554,7 @@ impl<'a> AppState<'a> {
                     open_add_link_dialog(
                         self.window.hwnd,
                         self.bg_tx.clone(),
-                        self.core.config.general.hide_from_capture,
+                        self.is_capture_excluded(),
                     );
                 }
                 PlatformCommand::DismissNotification(id) => {
@@ -639,9 +619,17 @@ impl<'a> AppState<'a> {
         self.core.dpi = monitor.dpi.max(96) as f32;
         self.core.dpi_scale = scale;
         self.window.reposition(x, y, phys_w, phys_h);
+        let eff_dpi = if monitor.dpi > 96 {
+            monitor.dpi
+        } else {
+            dpi_for_window(self.window.hwnd).max(96)
+        };
+        let eff_scale = (eff_dpi as f32) / 96.0;
+        self.core.dpi = eff_dpi as f32;
+        self.core.dpi_scale = eff_scale;
         let _ = self
             .renderer
-            .resize_and_set_dpi(phys_w as u32, phys_h as u32, monitor.dpi as f32);
+            .resize_and_set_dpi(phys_w as u32, phys_h as u32, eff_dpi as f32);
         self.fullscreen_watcher
             .set_target_monitor(monitor.handle, monitor.rect);
         self.render_if_visible();
@@ -716,8 +704,12 @@ impl<'a> AppState<'a> {
                         VolumeOsdMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
                     self.modules.audio_devices =
                         AudioDeviceMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
-                    self.modules.audio_mixer =
-                        AudioMixerManager::start(self.window.hwnd, self.bg_tx.clone()).ok();
+                    self.modules.audio_mixer = AudioMixerManager::start(
+                        self.window.hwnd,
+                        self.bg_tx.clone(),
+                        self.os_caps.is_windows_11,
+                    )
+                    .ok();
                     self.modules.system_osd =
                         SystemOsdMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
                 }
@@ -821,7 +813,6 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 let inside = hit != IslandHit::Outside || in_drop_approach;
 
                 self.window.set_click_through(!inside);
-                self.sync_window_rgn(&snapshot, in_drop_approach);
                 if !inside {
                     self.hits.cancel_interaction();
                 }
@@ -1200,6 +1191,9 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 self.dispatch_action(UiAction::TimerToggle);
             }
             PlatformEvent::TrayToggleCaptureExclusion => {
+                if !self.os_caps.supports_exclude_from_capture {
+                    return;
+                }
                 self.core.config.general.hide_from_capture =
                     !self.core.config.general.hide_from_capture;
                 self.window
@@ -1374,7 +1368,6 @@ impl<'a> NotchAppHandler for AppState<'a> {
             );
         }
         let snapshot = self.make_snapshot();
-        self.sync_window_rgn(&snapshot, false);
         let _ = self
             .renderer
             .render(&snapshot, &self.core.theme, &mut self.hits);
@@ -1414,7 +1407,11 @@ impl<'a> NotchAppHandler for AppState<'a> {
     }
 
     fn is_capture_excluded(&self) -> bool {
-        self.core.config.general.hide_from_capture
+        self.os_caps.supports_exclude_from_capture && self.core.config.general.hide_from_capture
+    }
+
+    fn capture_exclusion_supported(&self) -> bool {
+        self.os_caps.supports_exclude_from_capture
     }
 
     fn notification_tray_hint(&self) -> Option<&'static str> {
@@ -1429,6 +1426,17 @@ impl<'a> NotchAppHandler for AppState<'a> {
 fn main() -> Result<()> {
     enable_per_monitor_dpi_v2();
     let _ole = OleGuard::init()?;
+
+    let os_caps = OsCaps::detect();
+    eprintln!(
+        "ly-notch: OS Windows {}.{} build {} (win11={}, capture_exclude={}, sparse_pkg={})",
+        os_caps.major,
+        os_caps.minor,
+        os_caps.build,
+        os_caps.is_windows_11,
+        os_caps.supports_exclude_from_capture,
+        os_caps.supports_sparse_package
+    );
 
     let config_path = default_config_path();
     let todos_path = default_todos_path();
@@ -1461,7 +1469,6 @@ fn main() -> Result<()> {
     core.dpi_scale = scale;
 
     let window = NotchWindow::create(win_x, win_y, phys_w, phys_h)?;
-    window.set_capture_exclusion(core.config.general.hide_from_capture);
     window.register_toggle_hotkey(&core.config.general.toggle_hotkey);
     let mut renderer = Renderer::new(
         window.hwnd,
@@ -1475,7 +1482,12 @@ fn main() -> Result<()> {
     let fullscreen_watcher =
         FullscreenWatcher::install(window.hwnd, monitor.handle, monitor.rect, bg_tx.clone());
     let _config_watcher = ConfigWatcher::start(&config_path, window.hwnd, bg_tx.clone())?;
-    let modules = ModuleHandles::init_enabled(&core.config, window.hwnd, &bg_tx);
+    let modules = ModuleHandles::init_enabled(
+        &core.config,
+        window.hwnd,
+        &bg_tx,
+        os_caps.is_windows_11,
+    );
 
     let springs = NotchSprings::from_core(&core);
     let visualizer = AudioVisualizer::default();
@@ -1510,8 +1522,9 @@ fn main() -> Result<()> {
         ..UiSnapshot::default()
     };
     renderer.render(&initial_snapshot, &core.theme, &mut hits)?;
+    window.show_noactivate();
+    window.set_capture_exclusion(core.config.general.hide_from_capture);
 
-    let frame_waitable = renderer.frame_waitable();
     let mut app = AppState {
         core,
         springs,
@@ -1524,6 +1537,7 @@ fn main() -> Result<()> {
         window: &window,
         fullscreen_watcher: &fullscreen_watcher,
         modules,
+        os_caps,
         config_path,
         todos_path,
         start_instant: Instant::now(),
@@ -1536,11 +1550,10 @@ fn main() -> Result<()> {
         bg_tx,
         bg_rx,
     };
-    app.sync_window_rgn(&initial_snapshot, false);
     app.sync_sysmon();
     app.spawn_weather_refresh();
     window.sync_weather_timer(true);
 
-    run_event_loop(&window, frame_waitable, &mut app);
+    run_event_loop(&window, &mut app);
     Ok(())
 }

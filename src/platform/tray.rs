@@ -6,8 +6,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, PostMessageW,
-    SetForegroundWindow, TrackPopupMenu, IDI_APPLICATION, MF_CHECKED, MF_STRING, MF_UNCHECKED,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
+    SetForegroundWindow, TrackPopupMenu, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_STRING,
+    MF_UNCHECKED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 use windows::core::{w, PCWSTR};
 
@@ -57,6 +57,7 @@ impl TrayIcon {
         hwnd: HWND,
         is_hidden: bool,
         exclude_capture: bool,
+        capture_supported: bool,
         notif_hint: Option<&str>,
     ) -> Option<PlatformEvent> {
         unsafe {
@@ -76,13 +77,18 @@ impl TrayIcon {
                 CMD_TIMER as usize,
                 w!("Toggle Focus Timer (25m)"),
             );
-            let cap_flags = MF_STRING | if exclude_capture { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(
-                menu,
-                cap_flags,
-                CMD_TOGGLE_CAPTURE as usize,
-                w!("Hide from Screen Share"),
-            );
+            let (cap_flags, cap_label) = if capture_supported {
+                (
+                    MF_STRING | if exclude_capture { MF_CHECKED } else { MF_UNCHECKED },
+                    w!("Hide from Screen Share"),
+                )
+            } else {
+                (
+                    MF_STRING | MF_GRAYED,
+                    w!("Screen-Share Hide (Needs Win10 2004+)"),
+                )
+            };
+            let _ = AppendMenuW(menu, cap_flags, CMD_TOGGLE_CAPTURE as usize, cap_label);
             if let Some(hint) = notif_hint {
                 let wide: Vec<u16> = hint.encode_utf16().chain(std::iter::once(0)).collect();
                 let _ = AppendMenuW(
