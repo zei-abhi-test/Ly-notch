@@ -1,7 +1,9 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRoundRectRgn, DeleteObject, ScreenToClient, SetWindowRgn, HBRUSH, HRGN,
     RGN_OR,
@@ -16,16 +18,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, KillTimer, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
-    PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HTCLIENT, HTTRANSPARENT,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MB_ICONINFORMATION, MSG,
-    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CAPTURECHANGED, WM_CLIPBOARDUPDATE,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_INPUT, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_POWERBROADCAST,
-    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    WS_VISIBLE,
+    PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE,
+    HCURSOR, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE,
+    MB_ICONINFORMATION, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WDA_EXCLUDEFROMCAPTURE,
+    WDA_NONE, WM_APP, WM_CAPTURECHANGED, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_HOTKEY, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{w, Result};
 
@@ -57,6 +59,7 @@ pub struct NotchWindow {
     active_sysmon_timer: Cell<bool>,
     releasing_capture: Cell<bool>,
     hotkey_registered: Cell<bool>,
+    exclude_from_capture: Cell<bool>,
     cached_rgn: Cell<CachedRgnKey>,
     rgn_initialized: Cell<bool>,
     arrow_cursor: HCURSOR,
@@ -118,6 +121,7 @@ impl NotchWindow {
             active_sysmon_timer: Cell::new(false),
             releasing_capture: Cell::new(false),
             hotkey_registered: Cell::new(false),
+            exclude_from_capture: Cell::new(true),
             cached_rgn: Cell::new(None),
             rgn_initialized: Cell::new(false),
             arrow_cursor,
@@ -256,6 +260,11 @@ impl NotchWindow {
         }
     }
 
+    pub fn set_capture_exclusion(&self, exclude: bool) {
+        self.exclude_from_capture.set(exclude);
+        apply_capture_exclusion(self.hwnd, exclude);
+    }
+
     pub fn assert_topmost(&self) {
         unsafe {
             let _ = SetWindowPos(
@@ -273,6 +282,8 @@ impl NotchWindow {
     pub fn set_visible(&self, visible: bool) {
         if visible {
             self.assert_topmost();
+            // Re-apply display affinity when restoring from SW_HIDE so Windows 11 honors capture exclusion.
+            apply_capture_exclusion(self.hwnd, self.exclude_from_capture.get());
         } else {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -401,6 +412,7 @@ pub trait NotchAppHandler {
     fn hit_test_island_client(&self, x: f32, y: f32) -> bool;
     fn is_pointer_cursor(&self) -> bool;
     fn is_user_hidden(&self) -> bool;
+    fn is_capture_excluded(&self) -> bool;
     fn notification_tray_hint(&self) -> Option<&'static str>;
 }
 
@@ -413,6 +425,7 @@ struct LoopBridge {
     hit_test: unsafe fn(*mut c_void, f32, f32) -> bool,
     pointer_cursor: unsafe fn(*mut c_void) -> bool,
     user_hidden: unsafe fn(*const c_void) -> bool,
+    capture_excluded: unsafe fn(*const c_void) -> bool,
     notif_hint: unsafe fn(*const c_void) -> Option<&'static str>,
 }
 
@@ -438,6 +451,10 @@ unsafe fn pointer_cursor_trampoline<H: NotchAppHandler>(ptr: *mut c_void) -> boo
 
 unsafe fn user_hidden_trampoline<H: NotchAppHandler>(ptr: *const c_void) -> bool {
     unsafe { &*(ptr as *const H) }.is_user_hidden()
+}
+
+unsafe fn capture_excluded_trampoline<H: NotchAppHandler>(ptr: *const c_void) -> bool {
+    unsafe { &*(ptr as *const H) }.is_capture_excluded()
 }
 
 unsafe fn notif_hint_trampoline<H: NotchAppHandler>(ptr: *const c_void) -> Option<&'static str> {
@@ -468,6 +485,7 @@ pub fn run_event_loop<H: NotchAppHandler>(
         hit_test: hit_test_trampoline::<H>,
         pointer_cursor: pointer_cursor_trampoline::<H>,
         user_hidden: user_hidden_trampoline::<H>,
+        capture_excluded: capture_excluded_trampoline::<H>,
         notif_hint: notif_hint_trampoline::<H>,
     };
     unsafe {
@@ -720,15 +738,18 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_TRAY => {
             if (lparam.0 as u32) == WM_RBUTTONUP {
-                let (hidden, notif_hint) = get_bridge(hwnd)
+                let (hidden, exclude_cap, notif_hint) = get_bridge(hwnd)
                     .map(|b| unsafe {
                         (
                             (b.user_hidden)(b.handler as *const c_void),
+                            (b.capture_excluded)(b.handler as *const c_void),
                             (b.notif_hint)(b.handler as *const c_void),
                         )
                     })
-                    .unwrap_or((false, None));
-                if let Some(event) = TrayIcon::show_context_menu(hwnd, hidden, notif_hint) {
+                    .unwrap_or((false, true, None));
+                if let Some(event) =
+                    TrayIcon::show_context_menu(hwnd, hidden, exclude_cap, notif_hint)
+                {
                     emit_event(hwnd, event);
                 }
             }
@@ -782,5 +803,24 @@ fn emit_wake(hwnd: HWND) {
         unsafe {
             (bridge.wake)(bridge.handler);
         }
+    }
+}
+
+pub fn apply_capture_exclusion(hwnd: HWND, exclude: bool) -> bool {
+    let affinity = if exclude {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    let res = unsafe { SetWindowDisplayAffinity(hwnd, affinity) };
+    if let Err(err) = res {
+        let last_err = unsafe { GetLastError() };
+        eprintln!(
+            "ly-notch: SetWindowDisplayAffinity(exclude={exclude}) failed: {err} (GetLastError={})",
+            last_err.0
+        );
+        false
+    } else {
+        true
     }
 }

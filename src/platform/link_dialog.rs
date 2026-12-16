@@ -25,7 +25,7 @@ use windows::core::{w, PCWSTR};
 use crate::core::config::LinkShortcutConfig;
 use crate::core::events::PlatformEvent;
 use crate::platform::browsers::{browse_for_browser_exe, discover_installed_browsers, BrowserInfo};
-use crate::platform::window::WM_APP_WAKE;
+use crate::platform::window::{apply_capture_exclusion, WM_APP_WAKE};
 
 const IDC_NAME_EDIT: isize = 101;
 const IDC_URL_EDIT: isize = 102;
@@ -47,7 +47,11 @@ struct DialogState {
     args_edit: HWND,
 }
 
-pub fn open_add_link_dialog(main_hwnd: HWND, event_tx: Sender<PlatformEvent>) {
+pub fn open_add_link_dialog(
+    main_hwnd: HWND,
+    event_tx: Sender<PlatformEvent>,
+    exclude_capture: bool,
+) {
     if DIALOG_OPEN.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -56,12 +60,12 @@ pub fn open_add_link_dialog(main_hwnd: HWND, event_tx: Sender<PlatformEvent>) {
     let _ = thread::Builder::new()
         .name("ly-notch-link-dialog".to_string())
         .spawn(move || {
-            run_link_dialog(HWND(hwnd_raw as *mut c_void), event_tx);
+            run_link_dialog(HWND(hwnd_raw as *mut c_void), event_tx, exclude_capture);
             DIALOG_OPEN.store(false, Ordering::SeqCst);
         });
 }
 
-fn run_link_dialog(main_hwnd: HWND, event_tx: Sender<PlatformEvent>) {
+fn run_link_dialog(main_hwnd: HWND, event_tx: Sender<PlatformEvent>, exclude_capture: bool) {
     let browsers = discover_installed_browsers();
     let clip_url = read_clipboard_http_url();
     let suggested_name = clip_url
@@ -111,6 +115,7 @@ fn run_link_dialog(main_hwnd: HWND, event_tx: Sender<PlatformEvent>) {
     }) else {
         return;
     };
+    apply_capture_exclusion(hwnd, exclude_capture);
 
     let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
     let create_ctrl = |class: PCWSTR, text: &str, style: u32, cx: i32, cy: i32, cw: i32, ch: i32, id: isize| -> HWND {

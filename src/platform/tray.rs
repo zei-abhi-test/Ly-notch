@@ -6,8 +6,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, PostMessageW,
-    SetForegroundWindow, TrackPopupMenu, IDI_APPLICATION, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_NULL,
+    SetForegroundWindow, TrackPopupMenu, IDI_APPLICATION, MF_CHECKED, MF_STRING, MF_UNCHECKED,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 use windows::core::{w, PCWSTR};
 
@@ -19,6 +19,7 @@ const TRAY_UID: u32 = 1;
 const CMD_HIDE_SHOW: u32 = 999;
 const CMD_TIMER: u32 = 1000;
 const CMD_ENABLE_NOTIF: u32 = 1003;
+const CMD_TOGGLE_CAPTURE: u32 = 1004;
 const CMD_RELOAD: u32 = 1001;
 const CMD_EXIT: u32 = 1002;
 
@@ -55,6 +56,7 @@ impl TrayIcon {
     pub fn show_context_menu(
         hwnd: HWND,
         is_hidden: bool,
+        exclude_capture: bool,
         notif_hint: Option<&str>,
     ) -> Option<PlatformEvent> {
         unsafe {
@@ -73,6 +75,13 @@ impl TrayIcon {
                 MF_STRING,
                 CMD_TIMER as usize,
                 w!("Toggle Focus Timer (25m)"),
+            );
+            let cap_flags = MF_STRING | if exclude_capture { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(
+                menu,
+                cap_flags,
+                CMD_TOGGLE_CAPTURE as usize,
+                w!("Hide from Screen Share"),
             );
             if let Some(hint) = notif_hint {
                 let wide: Vec<u16> = hint.encode_utf16().chain(std::iter::once(0)).collect();
@@ -105,6 +114,7 @@ impl TrayIcon {
             match cmd.0 as u32 {
                 CMD_HIDE_SHOW => Some(PlatformEvent::TrayToggleHideRequested),
                 CMD_TIMER => Some(PlatformEvent::TrayToggleTimerRequested),
+                CMD_TOGGLE_CAPTURE => Some(PlatformEvent::TrayToggleCaptureExclusion),
                 CMD_ENABLE_NOTIF => Some(PlatformEvent::TrayEnableNotificationsRequested),
                 CMD_RELOAD => Some(PlatformEvent::TrayReloadRequested),
                 CMD_EXIT => Some(PlatformEvent::TrayExitRequested),
