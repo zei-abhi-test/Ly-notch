@@ -23,6 +23,7 @@ use windows::core::PCWSTR;
 
 use crate::core::config::{parse_config, serialize_default_config, NotchConfig};
 use crate::core::events::PlatformEvent;
+use crate::core::todo::TodoList;
 use crate::platform::window::WM_APP_WAKE;
 
 const DEBOUNCE_MS: u32 = 150;
@@ -33,6 +34,28 @@ pub fn default_config_path() -> PathBuf {
     } else {
         PathBuf::from("config.toml")
     }
+}
+
+pub fn default_todos_path() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        PathBuf::from(appdata).join("ly-notch").join("todos.json")
+    } else {
+        PathBuf::from("todos.json")
+    }
+}
+
+pub fn load_todos_from_disk(path: &Path) -> TodoList {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return TodoList::default();
+    };
+    TodoList::from_json(&raw).unwrap_or_default()
+}
+
+pub fn save_todos_to_disk(path: &Path, todos: &TodoList) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, todos.to_json());
 }
 
 pub fn ensure_and_load_config(path: &Path) -> Option<NotchConfig> {

@@ -1,5 +1,6 @@
 pub mod audio_devices;
 pub mod audio_loopback;
+pub mod audio_mixer;
 pub mod browsers;
 pub mod clipboard;
 pub mod config_watcher;
@@ -18,6 +19,7 @@ pub mod scripts;
 pub mod sysmon;
 pub mod system_osd;
 pub mod time;
+pub mod todo_dialog;
 pub mod tray;
 pub mod volume_osd;
 pub mod weather;

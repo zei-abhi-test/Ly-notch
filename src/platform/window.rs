@@ -401,6 +401,7 @@ pub trait NotchAppHandler {
     fn hit_test_island_client(&self, x: f32, y: f32) -> bool;
     fn is_pointer_cursor(&self) -> bool;
     fn is_user_hidden(&self) -> bool;
+    fn notification_tray_hint(&self) -> Option<&'static str>;
 }
 
 struct LoopBridge {
@@ -412,6 +413,7 @@ struct LoopBridge {
     hit_test: unsafe fn(*mut c_void, f32, f32) -> bool,
     pointer_cursor: unsafe fn(*mut c_void) -> bool,
     user_hidden: unsafe fn(*const c_void) -> bool,
+    notif_hint: unsafe fn(*const c_void) -> Option<&'static str>,
 }
 
 unsafe fn dispatch_trampoline<H: NotchAppHandler>(ptr: *mut c_void, event: PlatformEvent) {
@@ -438,6 +440,10 @@ unsafe fn user_hidden_trampoline<H: NotchAppHandler>(ptr: *const c_void) -> bool
     unsafe { &*(ptr as *const H) }.is_user_hidden()
 }
 
+unsafe fn notif_hint_trampoline<H: NotchAppHandler>(ptr: *const c_void) -> Option<&'static str> {
+    unsafe { &*(ptr as *const H) }.notification_tray_hint()
+}
+
 impl Drop for NotchWindow {
     fn drop(&mut self) {
         if self.hotkey_registered.get() {
@@ -462,6 +468,7 @@ pub fn run_event_loop<H: NotchAppHandler>(
         hit_test: hit_test_trampoline::<H>,
         pointer_cursor: pointer_cursor_trampoline::<H>,
         user_hidden: user_hidden_trampoline::<H>,
+        notif_hint: notif_hint_trampoline::<H>,
     };
     unsafe {
         SetWindowLongPtrW(
@@ -713,10 +720,15 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_TRAY => {
             if (lparam.0 as u32) == WM_RBUTTONUP {
-                let hidden = get_bridge(hwnd)
-                    .map(|b| unsafe { (b.user_hidden)(b.handler as *const c_void) })
-                    .unwrap_or(false);
-                if let Some(event) = TrayIcon::show_context_menu(hwnd, hidden) {
+                let (hidden, notif_hint) = get_bridge(hwnd)
+                    .map(|b| unsafe {
+                        (
+                            (b.user_hidden)(b.handler as *const c_void),
+                            (b.notif_hint)(b.handler as *const c_void),
+                        )
+                    })
+                    .unwrap_or((false, None));
+                if let Some(event) = TrayIcon::show_context_menu(hwnd, hidden, notif_hint) {
                     emit_event(hwnd, event);
                 }
             }

@@ -9,7 +9,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, TrackPopupMenu, IDI_APPLICATION, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 
 use crate::core::events::PlatformEvent;
 
@@ -18,6 +18,7 @@ pub const WM_APP_TRAY: u32 = WM_APP + 2;
 const TRAY_UID: u32 = 1;
 const CMD_HIDE_SHOW: u32 = 999;
 const CMD_TIMER: u32 = 1000;
+const CMD_ENABLE_NOTIF: u32 = 1003;
 const CMD_RELOAD: u32 = 1001;
 const CMD_EXIT: u32 = 1002;
 
@@ -51,7 +52,11 @@ impl TrayIcon {
         Self { nid }
     }
 
-    pub fn show_context_menu(hwnd: HWND, is_hidden: bool) -> Option<PlatformEvent> {
+    pub fn show_context_menu(
+        hwnd: HWND,
+        is_hidden: bool,
+        notif_hint: Option<&str>,
+    ) -> Option<PlatformEvent> {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return None;
@@ -69,6 +74,15 @@ impl TrayIcon {
                 CMD_TIMER as usize,
                 w!("Toggle Focus Timer (25m)"),
             );
+            if let Some(hint) = notif_hint {
+                let wide: Vec<u16> = hint.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    CMD_ENABLE_NOTIF as usize,
+                    PCWSTR(wide.as_ptr()),
+                );
+            }
             let _ = AppendMenuW(menu, MF_STRING, CMD_RELOAD as usize, w!("Reload Config"));
             let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT as usize, w!("Exit"));
 
@@ -91,6 +105,7 @@ impl TrayIcon {
             match cmd.0 as u32 {
                 CMD_HIDE_SHOW => Some(PlatformEvent::TrayToggleHideRequested),
                 CMD_TIMER => Some(PlatformEvent::TrayToggleTimerRequested),
+                CMD_ENABLE_NOTIF => Some(PlatformEvent::TrayEnableNotificationsRequested),
                 CMD_RELOAD => Some(PlatformEvent::TrayReloadRequested),
                 CMD_EXIT => Some(PlatformEvent::TrayExitRequested),
                 _ => None,
