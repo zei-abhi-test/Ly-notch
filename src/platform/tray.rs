@@ -16,6 +16,7 @@ use crate::core::events::PlatformEvent;
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
 
 const TRAY_UID: u32 = 1;
+const CMD_HIDE_SHOW: u32 = 999;
 const CMD_TIMER: u32 = 1000;
 const CMD_RELOAD: u32 = 1001;
 const CMD_EXIT: u32 = 1002;
@@ -50,12 +51,18 @@ impl TrayIcon {
         Self { nid }
     }
 
-    pub fn show_context_menu(hwnd: HWND) -> Option<PlatformEvent> {
+    pub fn show_context_menu(hwnd: HWND, is_hidden: bool) -> Option<PlatformEvent> {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return None;
             };
 
+            let toggle_label = if is_hidden {
+                w!("Show Notch (Win+J)")
+            } else {
+                w!("Hide Notch (Win+J)")
+            };
+            let _ = AppendMenuW(menu, MF_STRING, CMD_HIDE_SHOW as usize, toggle_label);
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
@@ -82,6 +89,7 @@ impl TrayIcon {
             let _ = DestroyMenu(menu);
 
             match cmd.0 as u32 {
+                CMD_HIDE_SHOW => Some(PlatformEvent::TrayToggleHideRequested),
                 CMD_TIMER => Some(PlatformEvent::TrayToggleTimerRequested),
                 CMD_RELOAD => Some(PlatformEvent::TrayReloadRequested),
                 CMD_EXIT => Some(PlatformEvent::TrayExitRequested),

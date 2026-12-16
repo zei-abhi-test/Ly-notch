@@ -48,7 +48,7 @@ use crate::platform::system_osd::SystemOsdMonitor;
 use crate::platform::volume_osd::VolumeOsdMonitor;
 use crate::platform::window::{run_event_loop, NotchAppHandler, NotchWindow};
 use crate::ui::geometry::{
-    bubble_rect_from_snapshot, hit_test_island, pill_rect_from_snapshot, IslandHit,
+    bubble_rect_from_snapshot, hit_test_island, pill_rect_from_snapshot, IslandHit, PillRect,
 };
 use crate::ui::hit_test::{ControlId, CursorKind, HitRegistry};
 use crate::ui::renderer::Renderer;
@@ -178,6 +178,7 @@ struct AppState<'a> {
     config_path: PathBuf,
     start_instant: Instant,
     sysmon_sampling: bool,
+    hwnd_hidden: bool,
     bg_tx: Sender<PlatformEvent>,
     bg_rx: Receiver<PlatformEvent>,
 }
@@ -192,7 +193,42 @@ impl<'a> AppState<'a> {
         (x * 96.0 / dpi, y * 96.0 / dpi)
     }
 
+    fn sync_alert_timer_if_visible(&self, dur: Option<u32>) {
+        if self.core.is_visible() {
+            self.window.sync_alert_timer(dur);
+        } else {
+            self.window.sync_alert_timer(None);
+        }
+    }
+
+    fn sync_media_runtime(&mut self) {
+        if !self.core.is_visible() {
+            self.window.sync_media_timer(false);
+            self.modules.loopback = None;
+            self.visualizer.set_stopped();
+            return;
+        }
+        self.modules.sync_loopback(
+            &self.core.config,
+            self.core.media.playback,
+            self.window.hwnd,
+            &self.bg_tx,
+        );
+        self.window.sync_media_timer(
+            self.core.config.modules.media
+                && self.core.media.playback == PlaybackState::Playing
+                && self.core.media.duration_ms > 0,
+        );
+        if self.core.media.playback != PlaybackState::Playing {
+            self.visualizer.set_stopped();
+        }
+    }
+
     fn reschedule_activity_timer(&self) {
+        if !self.core.is_visible() {
+            self.window.stop_activity_timer();
+            return;
+        }
         match self.core.activities.next_expiry_ms(self.now_ms()) {
             Some(ms) => self.window.start_activity_timer(ms.min(u32::MAX as u64) as u32),
             None => self.window.stop_activity_timer(),
@@ -212,6 +248,54 @@ impl<'a> AppState<'a> {
         }
     }
 
+    fn sync_window_rgn(&self, snapshot: &UiSnapshot, allow_drop_halo: bool) {
+        if allow_drop_halo || self.core.hovered || self.core.shelf.drag_hovering {
+            // Keep expanded/drag bounds clipped only when settled idle/compact so drag-in never gets clipped.
+            if allow_drop_halo || self.core.shelf.drag_hovering {
+                self.window.sync_hit_region(None);
+                return;
+            }
+        }
+        let scale = self.core.dpi_scale.max(1.0);
+        let pill = pill_rect_from_snapshot(snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
+        let bubble = bubble_rect_from_snapshot(snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
+        let to_phys = |r: PillRect| {
+            (
+                (r.x * scale).floor() as i32,
+                (r.y * scale).floor() as i32,
+                ((r.x + r.width) * scale).ceil() as i32,
+                ((r.y + r.height) * scale).ceil() as i32,
+                (r.radius * 2.0 * scale).round().max(1.0) as i32,
+            )
+        };
+        self.window
+            .sync_hit_region(Some((to_phys(pill), bubble.map(to_phys))));
+    }
+
+    fn suspend_idle_work(&mut self) {
+        self.window.set_visible(false);
+        self.hwnd_hidden = true;
+        self.window.set_click_through(true);
+        self.window.stop_all_timers();
+        self.modules.loopback = None;
+        self.visualizer.set_stopped();
+        self.hits.cancel_interaction();
+        self.sysmon_sampling = false;
+    }
+
+    fn resume_from_hide(&mut self) {
+        self.hwnd_hidden = false;
+        self.window.set_visible(true);
+        self.sync_sysmon();
+        self.window
+            .sync_focus_timer(self.core.timer.recommended_tick_ms());
+        self.sync_media_runtime();
+        if let Some(ref alert) = self.core.active_alert {
+            self.window.sync_alert_timer(Some(alert.duration_ms()));
+        }
+        self.reschedule_activity_timer();
+    }
+
     fn make_snapshot(&self) -> UiSnapshot {
         let base = self.springs.snapshot(self.core.hovered);
         let (title, artist, has_track) = match &self.core.media.track {
@@ -227,6 +311,7 @@ impl<'a> AppState<'a> {
             corner_radius: base.corner_radius,
             content_opacity: base.content_opacity,
             offset_x: base.offset_x,
+            offset_y: base.offset_y,
             bubble_width: base.bubble_width,
             bubble_offset_x: base.bubble_offset_x,
             bubble_opacity: base.bubble_opacity,
@@ -267,6 +352,7 @@ impl<'a> AppState<'a> {
     fn render_if_visible(&mut self) {
         if self.core.is_visible() {
             let snapshot = self.make_snapshot();
+            self.sync_window_rgn(&snapshot, false);
             let _ = self
                 .renderer
                 .render(&snapshot, &self.core.theme, &mut self.hits);
@@ -384,10 +470,10 @@ impl<'a> AppState<'a> {
 
     fn apply_state_effects(&mut self, effects: StateEffects) {
         if effects.visibility_changed {
-            self.window.set_visible(effects.visible);
             if !effects.visible {
-                self.window.set_click_through(true);
-                self.hits.cancel_interaction();
+                self.suspend_idle_work();
+            } else {
+                self.resume_from_hide();
             }
         }
         self.sync_sysmon();
@@ -534,8 +620,14 @@ impl<'a> AppState<'a> {
         };
         let monitor_changed = new_cfg.general.monitor != self.core.config.general.monitor
             || new_cfg.general.top_margin != self.core.config.general.top_margin;
+        let hotkey_changed =
+            new_cfg.general.toggle_hotkey != self.core.config.general.toggle_hotkey;
 
         let effects = self.core.apply_config(new_cfg);
+        if hotkey_changed {
+            self.window
+                .register_toggle_hotkey(&self.core.config.general.toggle_hotkey);
+        }
         self.modules.sync_loopback(
             &self.core.config,
             self.core.media.playback,
@@ -574,6 +666,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 let inside = hit != IslandHit::Outside || in_drop_approach;
 
                 self.window.set_click_through(!inside);
+                self.sync_window_rgn(&snapshot, in_drop_approach);
                 if !inside {
                     self.hits.cancel_interaction();
                 }
@@ -699,20 +792,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
             }
             PlatformEvent::MediaPlaybackChanged(playback) => {
                 if self.core.apply_playback(playback, Instant::now()) {
-                    self.modules.sync_loopback(
-                        &self.core.config,
-                        playback,
-                        self.window.hwnd,
-                        &self.bg_tx,
-                    );
-                    self.window.sync_media_timer(
-                        self.core.config.modules.media
-                            && playback == PlaybackState::Playing
-                            && self.core.media.duration_ms > 0,
-                    );
-                    if playback != PlaybackState::Playing {
-                        self.visualizer.set_stopped();
-                    }
+                    self.sync_media_runtime();
                     self.springs.set_targets(self.core.target());
                     self.render_if_visible();
                 }
@@ -724,11 +804,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 let changed = self
                     .core
                     .apply_media_timeline(position_ms, duration_ms, Instant::now());
-                self.window.sync_media_timer(
-                    self.core.config.modules.media
-                        && self.core.media.playback == PlaybackState::Playing
-                        && self.core.media.duration_ms > 0,
-                );
+                self.sync_media_runtime();
                 if changed {
                     self.springs.set_targets(self.core.target());
                     self.render_if_visible();
@@ -908,7 +984,11 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 if !self.core.config.modules.file_shelf {
                     return;
                 }
-                if self.core.shelf.add_paths(paths) > 0 {
+                if let Some(dur) = self.core.apply_files_dropped(paths) {
+                    self.sync_alert_timer_if_visible(Some(dur));
+                    self.springs.set_targets(self.core.target());
+                    self.render_if_visible();
+                } else {
                     self.springs.set_targets(self.core.target());
                     self.render_if_visible();
                 }
@@ -935,7 +1015,10 @@ impl<'a> NotchAppHandler for AppState<'a> {
                     return;
                 }
                 let entries = capture_clipboard_on_update();
-                if !entries.is_empty() && self.core.apply_clipboard_captured(entries) > 0 {
+                if !entries.is_empty() {
+                    if let Some(dur) = self.core.apply_clipboard_captured(entries) {
+                        self.sync_alert_timer_if_visible(Some(dur));
+                    }
                     self.springs.set_targets(self.core.target());
                     self.render_if_visible();
                 }
@@ -943,6 +1026,29 @@ impl<'a> NotchAppHandler for AppState<'a> {
             PlatformEvent::ShelfFlashExpired => {
                 if self.core.shelf.copied_flash_id.take().is_some() {
                     self.render_if_visible();
+                }
+            }
+            PlatformEvent::TrayToggleHideRequested | PlatformEvent::HotkeyToggleHide => {
+                let effects = self.core.toggle_user_hidden();
+                if self.core.is_hidden_fullscreen() {
+                    if !self.hwnd_hidden {
+                        self.suspend_idle_work();
+                    }
+                    return;
+                }
+                self.sync_sysmon();
+                if effects.visible {
+                    self.resume_from_hide();
+                    self.springs.set_targets(self.core.target());
+                    self.render_if_visible();
+                } else {
+                    self.window.set_click_through(true);
+                    self.hits.cancel_interaction();
+                    self.springs.set_targets(self.core.target());
+                    let snapshot = self.make_snapshot();
+                    let _ = self
+                        .renderer
+                        .render(&snapshot, &self.core.theme, &mut self.hits);
                 }
             }
             PlatformEvent::TrayExitRequested => {
@@ -961,7 +1067,25 @@ impl<'a> NotchAppHandler for AppState<'a> {
     fn on_frame(&mut self, dt: f32) -> bool {
         self.on_wake();
 
-        if !self.core.is_visible() {
+        if self.core.is_hidden_fullscreen() {
+            return false;
+        }
+        if self.core.hidden_user {
+            if self.hwnd_hidden {
+                return false;
+            }
+            if dt <= 0.0 {
+                return self.springs.any_active();
+            }
+            self.springs.step_all(self.spring_params, dt);
+            let snapshot = self.make_snapshot();
+            let _ = self
+                .renderer
+                .render(&snapshot, &self.core.theme, &mut self.hits);
+            if self.springs.any_active() {
+                return true;
+            }
+            self.suspend_idle_work();
             return false;
         }
 
@@ -986,6 +1110,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
             );
         }
         let snapshot = self.make_snapshot();
+        self.sync_window_rgn(&snapshot, false);
         let _ = self
             .renderer
             .render(&snapshot, &self.core.theme, &mut self.hits);
@@ -1016,6 +1141,10 @@ impl<'a> NotchAppHandler for AppState<'a> {
 
     fn is_pointer_cursor(&self) -> bool {
         self.hits.active_cursor() == CursorKind::Pointer
+    }
+
+    fn is_user_hidden(&self) -> bool {
+        self.core.hidden_user
     }
 }
 
@@ -1048,6 +1177,7 @@ fn main() -> Result<()> {
     core.dpi_scale = scale;
 
     let window = NotchWindow::create(win_x, win_y, phys_w, phys_h)?;
+    window.register_toggle_hotkey(&core.config.general.toggle_hotkey);
     let mut renderer = Renderer::new(
         window.hwnd,
         phys_w as u32,
@@ -1105,9 +1235,11 @@ fn main() -> Result<()> {
         config_path,
         start_instant: Instant::now(),
         sysmon_sampling: false,
+        hwnd_hidden: false,
         bg_tx,
         bg_rx,
     };
+    app.sync_window_rgn(&initial_snapshot, false);
 
     run_event_loop(&window, frame_waitable, &mut app);
     Ok(())

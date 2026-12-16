@@ -37,6 +37,21 @@ pub enum CardKind {
     Shelf,
 }
 
+impl CardKind {
+    pub fn from_config_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "media" => Some(Self::Media),
+            "timer" => Some(Self::Timer),
+            "audio" => Some(Self::Audio),
+            "stats" | "sysmon" | "system_monitor" => Some(Self::SysMon),
+            "links" => Some(Self::Links),
+            "live" | "activity" => Some(Self::Activity),
+            "shelf" | "file_shelf" => Some(Self::Shelf),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioOutputDevice {
     pub id: String,
@@ -196,5 +211,7 @@ pub enum PlatformEvent {
     #[cfg_attr(not(feature = "notifications-winrt"), allow(dead_code))]
     NotificationRemoved(u32),
     TrayReloadRequested,
+    TrayToggleHideRequested,
+    HotkeyToggleHide,
     TrayExitRequested,
 }

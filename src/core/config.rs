@@ -43,6 +43,83 @@ impl<'de> Deserialize<'de> for MonitorSelection {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotkeyCombo {
+    pub win: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub vk: u32,
+}
+
+impl HotkeyCombo {
+    pub fn default_win_j() -> Self {
+        Self {
+            win: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            vk: 0x4A,
+        }
+    }
+
+    pub fn fallback_ctrl_alt_j() -> Self {
+        Self {
+            win: false,
+            ctrl: true,
+            alt: true,
+            shift: false,
+            vk: 0x4A,
+        }
+    }
+}
+
+pub fn parse_hotkey_spec(raw: &str) -> Option<HotkeyCombo> {
+    let mut combo = HotkeyCombo {
+        win: false,
+        ctrl: false,
+        alt: false,
+        shift: false,
+        vk: 0,
+    };
+    for part in raw.split('+') {
+        let token = part.trim().to_ascii_lowercase();
+        if token.is_empty() {
+            continue;
+        }
+        match token.as_str() {
+            "win" | "super" | "meta" => combo.win = true,
+            "ctrl" | "control" => combo.ctrl = true,
+            "alt" => combo.alt = true,
+            "shift" => combo.shift = true,
+            other => {
+                if other.len() == 1 {
+                    let ch = other.as_bytes()[0];
+                    if ch.is_ascii_alphanumeric() {
+                        combo.vk = ch.to_ascii_uppercase() as u32;
+                    } else {
+                        return None;
+                    }
+                } else if let Some(num) = other.strip_prefix('f').and_then(|n| n.parse::<u32>().ok())
+                {
+                    if (1..=24).contains(&num) {
+                        combo.vk = 0x6F + num;
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    if combo.vk == 0 || (!combo.win && !combo.ctrl && !combo.alt && !combo.shift) {
+        None
+    } else {
+        Some(combo)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct GeneralConfig {
@@ -51,6 +128,8 @@ pub struct GeneralConfig {
     pub top_margin: i32,
     pub titlebar_dodge: bool,
     pub auto_collapse_on_link_open: bool,
+    pub toggle_hotkey: String,
+    pub pinned_tab: Option<String>,
 }
 
 impl Default for GeneralConfig {
@@ -61,6 +140,8 @@ impl Default for GeneralConfig {
             top_margin: 0,
             titlebar_dodge: true,
             auto_collapse_on_link_open: true,
+            toggle_hotkey: "Win+J".to_string(),
+            pinned_tab: None,
         }
     }
 }
@@ -366,5 +447,15 @@ accent = "#4285F4"
         assert_eq!(cfg.links.len(), 1);
         assert_eq!(cfg.links[0].label, "Work Gmail");
         assert_eq!(cfg.links[0].browser_args, vec!["--profile-directory=Profile 1"]);
+    }
+
+    #[test]
+    fn parses_toggle_hotkey_combos() {
+        assert_eq!(parse_hotkey_spec("Win+J"), Some(HotkeyCombo::default_win_j()));
+        assert_eq!(
+            parse_hotkey_spec("Ctrl+Alt+J"),
+            Some(HotkeyCombo::fallback_ctrl_alt_j())
+        );
+        assert_eq!(parse_hotkey_spec("invalid"), None);
     }
 }
