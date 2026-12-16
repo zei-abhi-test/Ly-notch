@@ -1849,8 +1849,27 @@ impl Renderer {
         theme: &ThemeConfig,
         hits: &mut HitRegistry,
     ) {
+        if snapshot.shelf.drag_hovering {
+            let drop_zone = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: pill.x + 8.0,
+                    top: pill.y + 30.0,
+                    right: pill.x + pill.width - 8.0,
+                    bottom: pill.y + pill.height - 8.0,
+                },
+                radiusX: 18.0,
+                radiusY: 18.0,
+            };
+            unsafe {
+                self.dot_brush
+                    .SetColor(&to_d2d_color(theme.accent, snapshot.content_opacity * 0.9));
+                self.d2d_context
+                    .DrawRoundedRectangle(&drop_zone, &self.dot_brush, 2.0, None);
+            }
+        }
+
         let header = if snapshot.shelf.drag_hovering {
-            "Drop files onto LY-NOTCH shelf".to_string()
+            "Release to pin onto LY-NOTCH Shelf".to_string()
         } else {
             format!("File Shelf ({}) — drag chips out", snapshot.shelf.labels.len())
         };
@@ -1858,7 +1877,7 @@ impl Renderer {
         let header_r = D2D_RECT_F {
             left: pill.x + 16.0,
             top: pill.y + 34.0,
-            right: pill.x + pill.width - 76.0,
+            right: pill.x + pill.width - 142.0,
             bottom: pill.y + 56.0,
         };
         unsafe {
@@ -1875,10 +1894,26 @@ impl Renderer {
         }
 
         if !snapshot.shelf.labels.is_empty() {
+            if snapshot.shelf.labels.len() > 1 {
+                unsafe {
+                    self.draw_button(
+                        ControlId::ShelfDragAll,
+                        RectF::new(pill.x + pill.width - 134.0, pill.y + 34.0, 60.0, 20.0),
+                        6.0,
+                        "Drag All",
+                        false,
+                        snapshot.content_opacity,
+                        theme,
+                        UiAction::ShelfStartDragOut(None),
+                        true,
+                        hits,
+                    );
+                }
+            }
             unsafe {
                 self.draw_button(
                     ControlId::ShelfClear,
-                    RectF::new(pill.x + pill.width - 68.0, pill.y + 34.0, 52.0, 22.0),
+                    RectF::new(pill.x + pill.width - 68.0, pill.y + 34.0, 52.0, 20.0),
                     6.0,
                     "Clear",
                     false,
@@ -1890,9 +1925,15 @@ impl Renderer {
                 );
             }
 
-            let y = pill.y + pill.height - 36.0;
-            for (idx, label) in snapshot.shelf.labels.iter().take(3).enumerate() {
-                let rect = RectF::new(pill.x + 16.0 + (idx as f32) * 112.0, y, 104.0, 24.0);
+            for (idx, label) in snapshot.shelf.labels.iter().take(6).enumerate() {
+                let row = idx / 3;
+                let col = idx % 3;
+                let rect = RectF::new(
+                    pill.x + 16.0 + (col as f32) * 116.0,
+                    pill.y + 62.0 + (row as f32) * 26.0,
+                    108.0,
+                    22.0,
+                );
                 unsafe {
                     self.draw_button(
                         ControlId::ShelfChip(idx),

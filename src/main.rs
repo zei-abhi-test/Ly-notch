@@ -26,12 +26,14 @@ use crate::platform::config_watcher::{
 use crate::platform::display::{
     compute_notch_window_rect, enable_per_monitor_dpi_v2, select_target_monitor,
 };
-use crate::platform::drop_shelf::{start_drag_out, DropShelfTarget};
+use crate::platform::drop_shelf::{
+    is_primary_mouse_button_down, start_drag_out, DropShelfTarget,
+};
 use crate::platform::fullscreen::FullscreenWatcher;
 use crate::platform::input::set_keyboard_raw_input;
 use crate::platform::ipc::IpcServer;
 use crate::platform::media_smtc::SmtcMonitor;
-use crate::platform::notifications::NotificationMonitor;
+use crate::platform::notifications::{activate_notification_app, NotificationMonitor};
 use crate::platform::privacy::PrivacyMonitor;
 use crate::platform::scripts::ScriptRunner;
 use crate::platform::system_osd::SystemOsdMonitor;
@@ -40,7 +42,7 @@ use crate::platform::window::{run_event_loop, NotchAppHandler, NotchWindow};
 use crate::ui::geometry::{
     bubble_rect_from_snapshot, hit_test_island, pill_rect_from_snapshot, IslandHit,
 };
-use crate::ui::hit_test::{CursorKind, HitRegistry};
+use crate::ui::hit_test::{ControlId, CursorKind, HitRegistry};
 use crate::ui::renderer::Renderer;
 use crate::ui::spring::{NotchSprings, SpringParams};
 use crate::ui::widgets::media::AudioVisualizer;
@@ -276,7 +278,17 @@ impl<'a> AppState<'a> {
                         vo.toggle_mic_mute();
                     }
                 }
-                PlatformCommand::DismissNotification | PlatformCommand::ActivateNotification => {
+                PlatformCommand::DismissNotification(id) => {
+                    if let Some(ref notif) = self.modules.notifications {
+                        notif.remove_notification(id);
+                    }
+                    self.springs.set_targets(self.core.target());
+                }
+                PlatformCommand::ActivateNotification { id, aumid, .. } => {
+                    activate_notification_app(&aumid);
+                    if let Some(ref notif) = self.modules.notifications {
+                        notif.remove_notification(id);
+                    }
                     self.springs.set_targets(self.core.target());
                 }
                 PlatformCommand::RenderNow => {
@@ -461,7 +473,13 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 let pill = pill_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
                 let bubble = bubble_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
                 let hit = hit_test_island(lx, ly, pill, bubble);
-                let inside = hit != IslandHit::Outside;
+                let in_drop_approach = self.core.config.modules.file_shelf
+                    && is_primary_mouse_button_down()
+                    && lx >= pill.x - 32.0
+                    && lx <= pill.x + pill.width + 32.0
+                    && ly >= 0.0
+                    && ly <= pill.y + pill.height + 24.0;
+                let inside = hit != IslandHit::Outside || in_drop_approach;
 
                 self.window.set_click_through(!inside);
                 if !inside {
@@ -525,9 +543,17 @@ impl<'a> NotchAppHandler for AppState<'a> {
                     self.dispatch_action(UiAction::VolumeScrollDelta(delta));
                 }
             }
-            PlatformEvent::DragOutRequested { .. } => {
+            PlatformEvent::DragOutRequested { x, y } => {
+                let (lx, ly) = self.to_logical(x, y);
+                let chip_idx = self.hits.hit_test(lx, ly).and_then(|region| match region.id {
+                    ControlId::ShelfChip(idx) => Some(Some(idx)),
+                    ControlId::ShelfDragAll => Some(None),
+                    _ => None,
+                });
                 self.hits.cancel_interaction();
-                self.dispatch_action(UiAction::ShelfStartDragOut);
+                if let Some(target_idx) = chip_idx {
+                    self.dispatch_action(UiAction::ShelfStartDragOut(target_idx));
+                }
             }
             PlatformEvent::FullscreenChanged(is_fs) => {
                 let effects = self.core.apply_fullscreen(is_fs);
@@ -767,6 +793,13 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 }
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
+            }
+            PlatformEvent::NotificationRemoved(id) => {
+                if let Some(next_timer) = self.core.remove_notification(id) {
+                    self.window.sync_alert_timer(next_timer);
+                    self.springs.set_targets(self.core.target());
+                    self.render_if_visible();
+                }
             }
             PlatformEvent::TrayExitRequested => {
                 self.core.handle_event(event);
