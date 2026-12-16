@@ -6,8 +6,8 @@ use crate::core::activities::{
 };
 use crate::core::config::{parse_hex_color, NotchConfig};
 use crate::core::events::{
-    CardKind, MediaControlAction, MediaTrack, NotificationPill, PlatformCommand, PlatformEvent,
-    PlaybackState, UiAction,
+    AudioOutputDevice, CardKind, MediaControlAction, MediaTrack, NotificationPill, PlatformCommand,
+    PlatformEvent, PlaybackState, UiAction,
 };
 use crate::core::shelf::FileShelf;
 use crate::core::timer::{FocusTimer, TimerMode, TimerStatus};
@@ -244,6 +244,9 @@ pub struct UiSnapshot {
     pub active_alert: Option<TransientAlert>,
     pub battery: BatteryState,
     pub privacy: PrivacyState,
+    pub volume_level: f32,
+    pub volume_muted: bool,
+    pub audio_devices: Vec<AudioOutputDevice>,
     pub activity: Option<ActivitySnapshot>,
     pub script_pill: Option<ScriptPillSnapshot>,
     pub timer: TimerSnapshot,
@@ -282,6 +285,9 @@ impl Default for UiSnapshot {
             active_alert: None,
             battery: BatteryState::default(),
             privacy: PrivacyState::default(),
+            volume_level: 1.0,
+            volume_muted: false,
+            audio_devices: Vec::new(),
             activity: None,
             script_pill: None,
             timer: TimerSnapshot {
@@ -311,6 +317,7 @@ pub const TOP_PADDING: f32 = 8.0;
 pub struct NotchCore {
     pub hovered: bool,
     pub hidden_fullscreen: bool,
+    pub dpi: f32,
     pub dpi_scale: f32,
     pub should_exit: bool,
     pub config: NotchConfig,
@@ -320,6 +327,9 @@ pub struct NotchCore {
     pub alert_queue: VecDeque<TransientAlert>,
     pub battery: BatteryState,
     pub privacy: PrivacyState,
+    pub volume_level: f32,
+    pub volume_muted: bool,
+    pub audio_devices: Vec<AudioOutputDevice>,
     pub activities: ActivityQueue,
     pub scripts: BTreeMap<String, ScriptOutputPayload>,
     pub timer: FocusTimer,
@@ -334,6 +344,7 @@ impl Default for NotchCore {
         Self {
             hovered: false,
             hidden_fullscreen: false,
+            dpi: 96.0,
             dpi_scale: 1.0,
             should_exit: false,
             config,
@@ -343,6 +354,9 @@ impl Default for NotchCore {
             alert_queue: VecDeque::new(),
             battery: BatteryState::default(),
             privacy: PrivacyState::default(),
+            volume_level: 1.0,
+            volume_muted: false,
+            audio_devices: Vec::new(),
             activities: ActivityQueue::default(),
             scripts: BTreeMap::new(),
             timer: FocusTimer::default(),
@@ -362,6 +376,9 @@ impl NotchCore {
         }
         if self.config.modules.timer {
             cards.push(CardKind::Timer);
+        }
+        if self.config.modules.system_osd {
+            cards.push(CardKind::Audio);
         }
         if self.config.modules.ipc && !self.activities.is_empty() {
             cards.push(CardKind::Activity);
@@ -477,6 +494,12 @@ impl NotchCore {
                 progress: None,
                 accent: self.theme.accent,
             },
+            CardKind::Audio => SecondaryBubbleSnapshot {
+                kind: CardKind::Audio,
+                glyph: "V".to_string(),
+                progress: Some(if self.volume_muted { 0.0 } else { self.volume_level }),
+                accent: self.theme.accent,
+            },
         };
         Some(snap)
     }
@@ -553,6 +576,7 @@ impl NotchCore {
                     (w, 32.0, 16.0, 1.0)
                 }
                 CardKind::Shelf => (180.0, 34.0, 17.0, 1.0),
+                CardKind::Audio => (180.0, 34.0, 17.0, 1.0),
             };
 
             if secondary.is_some() {
@@ -842,6 +866,23 @@ impl NotchCore {
             UiAction::VolumeScrollDelta(delta) => {
                 cmds.push(PlatformCommand::AdjustVolumeSteps(delta));
             }
+            UiAction::VolumeSetLevel(level) => {
+                let clamped = level.clamp(0.0, 1.0);
+                self.volume_level = clamped;
+                if clamped > 0.01 {
+                    self.volume_muted = false;
+                }
+                cmds.push(PlatformCommand::SetVolumeLevel(clamped));
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::VolumeMuteToggle => {
+                cmds.push(PlatformCommand::ToggleRenderMute);
+            }
+            UiAction::SelectAudioDevice(idx) => {
+                if let Some(dev) = self.audio_devices.get(idx) {
+                    cmds.push(PlatformCommand::SetDefaultAudioDevice(dev.id.clone()));
+                }
+            }
             UiAction::MicMuteToggle => {
                 cmds.push(PlatformCommand::ToggleMicMute);
             }
@@ -958,9 +999,25 @@ impl NotchCore {
         self.push_alert(TransientAlert::SystemOsd(SystemOsdKind::MicMute { muted }))
     }
 
+    pub fn sync_volume(&mut self, level: f32, muted: bool) {
+        self.volume_level = level.clamp(0.0, 1.0);
+        self.volume_muted = muted;
+    }
+
+    pub fn apply_audio_devices(&mut self, devices: Vec<AudioOutputDevice>) -> bool {
+        if self.audio_devices == devices {
+            return false;
+        }
+        self.audio_devices = devices;
+        true
+    }
+
     pub fn apply_volume(&mut self, level: f32, muted: bool) -> Option<u32> {
+        let clamped = level.clamp(0.0, 1.0);
+        self.volume_level = clamped;
+        self.volume_muted = muted;
         self.push_alert(TransientAlert::SystemOsd(SystemOsdKind::Volume {
-            level: level.clamp(0.0, 1.0),
+            level: clamped,
             muted,
         }))
     }

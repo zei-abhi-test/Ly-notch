@@ -28,8 +28,17 @@ pub enum MediaControlAction {
 pub enum CardKind {
     Media,
     Timer,
+    Audio,
     Activity,
     Shelf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioOutputDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub is_bluetooth: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -54,6 +63,9 @@ pub enum UiAction {
     NotificationDismiss,
     NotificationActivate,
     VolumeScrollDelta(i16),
+    VolumeSetLevel(f32),
+    VolumeMuteToggle,
+    SelectAudioDevice(usize),
     MicMuteToggle,
 }
 
@@ -67,6 +79,9 @@ pub enum PlatformCommand {
     PlayTimerChime,
     StartShelfDragOut(Vec<PathBuf>),
     AdjustVolumeSteps(i16),
+    SetVolumeLevel(f32),
+    ToggleRenderMute,
+    SetDefaultAudioDevice(String),
     ToggleMicMute,
     DismissNotification(u32),
     ActivateNotification {
@@ -95,6 +110,7 @@ pub enum PlatformEvent {
     PointerCancel,
     MouseWheel { x: f32, y: f32, delta: i16 },
     DragOutRequested { x: f32, y: f32 },
+    ForegroundAppChanged,
     FullscreenChanged(bool),
     DpiChanged {
         dpi: u32,
@@ -126,10 +142,15 @@ pub enum PlatformEvent {
         samples: Vec<f32>,
         sample_rate: u32,
     },
+    VolumeSynced {
+        level: f32,
+        muted: bool,
+    },
     VolumeChanged {
         level: f32,
         muted: bool,
     },
+    AudioDeviceListUpdated(Vec<AudioOutputDevice>),
     BrightnessChanged(u8),
     CapsLockChanged(bool),
     PowerStatusChanged {

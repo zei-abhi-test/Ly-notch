@@ -51,6 +51,9 @@ pub enum ControlId {
     ActivityDismiss,
     NotificationDismiss,
     NotificationBody,
+    AudioMuteToggle,
+    AudioVolumeSlider,
+    AudioDevice(usize),
     MicPrivacyDot,
 }
 
@@ -108,12 +111,12 @@ impl HitRegistry {
         self.hovered = next_hover;
 
         let scrub_action = self.captured.and_then(|cap_id| {
-            self.find(cap_id).and_then(|region| {
-                if matches!(region.id, ControlId::MediaSeekBar) {
-                    Some(UiAction::MediaSeekRatio(region.rect.normalized_x(x)))
-                } else {
-                    None
+            self.find(cap_id).and_then(|region| match region.id {
+                ControlId::MediaSeekBar => Some(UiAction::MediaSeekRatio(region.rect.normalized_x(x))),
+                ControlId::AudioVolumeSlider => {
+                    Some(UiAction::VolumeSetLevel(region.rect.normalized_x(x)))
                 }
+                _ => None,
             })
         });
 
@@ -139,11 +142,20 @@ impl HitRegistry {
 
         if let Some(cap_id) = was_captured {
             if let Some(region) = self.find(cap_id) {
-                if matches!(region.id, ControlId::MediaSeekBar) {
-                    return (
-                        Some(UiAction::MediaSeekRatio(region.rect.normalized_x(x))),
-                        dirty,
-                    );
+                match region.id {
+                    ControlId::MediaSeekBar => {
+                        return (
+                            Some(UiAction::MediaSeekRatio(region.rect.normalized_x(x))),
+                            dirty,
+                        );
+                    }
+                    ControlId::AudioVolumeSlider => {
+                        return (
+                            Some(UiAction::VolumeSetLevel(region.rect.normalized_x(x))),
+                            dirty,
+                        );
+                    }
+                    _ => {}
                 }
             }
         }

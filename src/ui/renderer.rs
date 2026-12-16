@@ -396,6 +396,7 @@ impl Renderer {
                     }
                     CardKind::Media => self.draw_expanded_media(pill, snapshot, theme, hits),
                     CardKind::Timer => self.draw_expanded_timer(pill, snapshot, theme, hits),
+                    CardKind::Audio => self.draw_expanded_audio(pill, snapshot, theme, hits),
                 }
             }
 
@@ -521,10 +522,11 @@ impl Renderer {
         let y = pill.y + 10.0;
         for &card in &snapshot.available_cards {
             let (label, w) = match card {
-                CardKind::Media => ("Media", 50.0),
-                CardKind::Timer => ("Timer", 50.0),
+                CardKind::Media => ("Media", 48.0),
+                CardKind::Timer => ("Timer", 46.0),
+                CardKind::Audio => ("Audio", 46.0),
                 CardKind::Activity => ("Live", 42.0),
-                CardKind::Shelf => ("Shelf", 48.0),
+                CardKind::Shelf => ("Shelf", 46.0),
             };
             let rect = RectF::new(x, y, w, 18.0);
             let active = snapshot.active_card == card;
@@ -648,6 +650,32 @@ impl Renderer {
             }
             Some(CardKind::Shelf) => {
                 let label = format!("Shelf ({})", snapshot.shelf.labels.len());
+                let label_w: Vec<u16> = label.encode_utf16().collect();
+                let r = D2D_RECT_F {
+                    left: pill.x + 14.0,
+                    top: pill.y,
+                    right: pill.x + pill.width - 14.0,
+                    bottom: pill.y + pill.height,
+                };
+                unsafe {
+                    self.text_brush
+                        .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+                    self.d2d_context.DrawText(
+                        &label_w,
+                        &self.subtitle_format,
+                        &r,
+                        &self.text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+            Some(CardKind::Audio) => {
+                let label = if snapshot.volume_muted {
+                    "VOL MUTED".to_string()
+                } else {
+                    format!("VOL {}%", (snapshot.volume_level * 100.0).round() as u32)
+                };
                 let label_w: Vec<u16> = label.encode_utf16().collect();
                 let r = D2D_RECT_F {
                     left: pill.x + 14.0,
@@ -1838,6 +1866,144 @@ impl Renderer {
                     false,
                     hits,
                 );
+            }
+        }
+    }
+
+    unsafe fn draw_expanded_audio(
+        &self,
+        pill: PillRect,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+        hits: &mut HitRegistry,
+    ) {
+        let vol_pct = (snapshot.volume_level.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let header = if snapshot.volume_muted {
+            "System Audio — MUTED".to_string()
+        } else {
+            format!("System Audio — {vol_pct}%")
+        };
+        let hw: Vec<u16> = header.encode_utf16().collect();
+        let hr = D2D_RECT_F {
+            left: pill.x + 16.0,
+            top: pill.y + 34.0,
+            right: pill.x + pill.width - 84.0,
+            bottom: pill.y + 54.0,
+        };
+        unsafe {
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+            self.d2d_context.DrawText(
+                &hw,
+                &self.title_format,
+                &hr,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.draw_button(
+                ControlId::AudioMuteToggle,
+                RectF::new(pill.x + pill.width - 74.0, pill.y + 34.0, 58.0, 20.0),
+                6.0,
+                if snapshot.volume_muted { "Unmute" } else { "Mute" },
+                snapshot.volume_muted,
+                snapshot.content_opacity,
+                theme,
+                UiAction::VolumeMuteToggle,
+                false,
+                hits,
+            );
+        }
+
+        let slider_rect = RectF::new(pill.x + 16.0, pill.y + 58.0, pill.width - 32.0, 14.0);
+        let track_y = slider_rect.y + 4.0;
+        let track = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: slider_rect.x,
+                top: track_y,
+                right: slider_rect.x + slider_rect.width,
+                bottom: track_y + 6.0,
+            },
+            radiusX: 3.0,
+            radiusY: 3.0,
+        };
+        let fill_ratio = if snapshot.volume_muted {
+            0.0
+        } else {
+            snapshot.volume_level.clamp(0.0, 1.0)
+        };
+        let fill = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: slider_rect.x,
+                top: track_y,
+                right: slider_rect.x + slider_rect.width * fill_ratio,
+                bottom: track_y + 6.0,
+            },
+            radiusX: 3.0,
+            radiusY: 3.0,
+        };
+        unsafe {
+            self.d2d_context
+                .FillRoundedRectangle(&track, &self.surface_brush);
+            if fill_ratio > 0.005 {
+                self.dot_brush
+                    .SetColor(&to_d2d_color(theme.accent, snapshot.content_opacity));
+                self.d2d_context
+                    .FillRoundedRectangle(&fill, &self.dot_brush);
+            }
+        }
+        hits.push(HitRegion {
+            id: ControlId::AudioVolumeSlider,
+            rect: slider_rect,
+            cursor: CursorKind::Pointer,
+            action: UiAction::VolumeSetLevel(snapshot.volume_level),
+            draggable: false,
+            slider: true,
+        });
+
+        let row_y = pill.y + pill.height - 32.0;
+        if snapshot.audio_devices.is_empty() {
+            let fallback_w: Vec<u16> = "Default Playback Output".encode_utf16().collect();
+            let fr = D2D_RECT_F {
+                left: pill.x + 16.0,
+                top: row_y,
+                right: pill.x + pill.width - 16.0,
+                bottom: row_y + 20.0,
+            };
+            unsafe {
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity * 0.65));
+                self.d2d_context.DrawText(
+                    &fallback_w,
+                    &self.subtitle_format,
+                    &fr,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        } else {
+            for (idx, dev) in snapshot.audio_devices.iter().take(3).enumerate() {
+                let short = if dev.is_bluetooth {
+                    format!("BT {}", dev.name)
+                } else {
+                    dev.name.clone()
+                };
+                let rect = RectF::new(pill.x + 16.0 + (idx as f32) * 116.0, row_y, 108.0, 22.0);
+                unsafe {
+                    self.draw_button(
+                        ControlId::AudioDevice(idx),
+                        rect,
+                        7.0,
+                        &short,
+                        dev.is_default,
+                        snapshot.content_opacity,
+                        theme,
+                        UiAction::SelectAudioDevice(idx),
+                        false,
+                        hits,
+                    );
+                }
             }
         }
     }

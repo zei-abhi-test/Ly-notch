@@ -60,6 +60,13 @@ impl VolumeOsdMonitor {
         .into();
         unsafe {
             endpoint.RegisterControlChangeNotify(&callback)?;
+            if let Ok(level) = endpoint.GetMasterVolumeLevelScalar() {
+                let muted = endpoint.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                let _ = event_tx.send(PlatformEvent::VolumeSynced {
+                    level: level.clamp(0.0, 1.0),
+                    muted,
+                });
+            }
         }
 
         Ok(Self {
@@ -117,6 +124,40 @@ impl VolumeOsdMonitor {
                 .event_tx
                 .send(PlatformEvent::VolumeChanged { level: next, muted });
             let _ = PostMessageW(self.hwnd, WM_APP_WAKE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    pub fn set_volume_scalar(&self, level: f32) {
+        let clamped = level.clamp(0.0, 1.0);
+        unsafe {
+            if clamped > 0.01 {
+                if let Ok(muted) = self.endpoint.GetMute() {
+                    if muted.as_bool() {
+                        let _ = self.endpoint.SetMute(false, std::ptr::null());
+                    }
+                }
+            }
+            let _ = self
+                .endpoint
+                .SetMasterVolumeLevelScalar(clamped, std::ptr::null());
+        }
+    }
+
+    pub fn toggle_render_mute(&self) {
+        unsafe {
+            let currently_muted = self.endpoint.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            let next_muted = !currently_muted;
+            if self.endpoint.SetMute(next_muted, std::ptr::null()).is_ok() {
+                let level = self
+                    .endpoint
+                    .GetMasterVolumeLevelScalar()
+                    .unwrap_or(0.5)
+                    .clamp(0.0, 1.0);
+                let _ = self
+                    .event_tx
+                    .send(PlatformEvent::VolumeChanged { level, muted: next_muted });
+                let _ = PostMessageW(self.hwnd, WM_APP_WAKE, WPARAM(0), LPARAM(0));
+            }
         }
     }
 
