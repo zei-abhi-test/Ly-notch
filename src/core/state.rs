@@ -10,6 +10,7 @@ use crate::core::events::{
     PlatformEvent, PlaybackState, UiAction,
 };
 use crate::core::shelf::FileShelf;
+use crate::core::sysmon::{SysMonSample, SysMonSnapshot, SysMonState};
 use crate::core::timer::{FocusTimer, TimerMode, TimerStatus};
 
 pub const VISUALIZER_BARS: usize = 16;
@@ -251,6 +252,7 @@ pub struct UiSnapshot {
     pub script_pill: Option<ScriptPillSnapshot>,
     pub timer: TimerSnapshot,
     pub shelf: ShelfSnapshot,
+    pub sysmon: SysMonSnapshot,
 }
 
 impl Default for UiSnapshot {
@@ -298,6 +300,7 @@ impl Default for UiSnapshot {
                 formatted: default_timer.formatted(),
             },
             shelf: ShelfSnapshot::default(),
+            sysmon: SysMonSnapshot::default(),
         }
     }
 }
@@ -334,6 +337,7 @@ pub struct NotchCore {
     pub scripts: BTreeMap<String, ScriptOutputPayload>,
     pub timer: FocusTimer,
     pub shelf: FileShelf,
+    pub sysmon: SysMonState,
     pub active_card: Option<CardKind>,
 }
 
@@ -361,6 +365,7 @@ impl Default for NotchCore {
             scripts: BTreeMap::new(),
             timer: FocusTimer::default(),
             shelf: FileShelf::default(),
+            sysmon: SysMonState::default(),
             active_card: None,
         }
     }
@@ -379,6 +384,9 @@ impl NotchCore {
         }
         if self.config.modules.system_osd {
             cards.push(CardKind::Audio);
+        }
+        if self.config.modules.system_monitor {
+            cards.push(CardKind::SysMon);
         }
         if self.config.modules.ipc && !self.activities.is_empty() {
             cards.push(CardKind::Activity);
@@ -500,6 +508,12 @@ impl NotchCore {
                 progress: Some(if self.volume_muted { 0.0 } else { self.volume_level }),
                 accent: self.theme.accent,
             },
+            CardKind::SysMon => SecondaryBubbleSnapshot {
+                kind: CardKind::SysMon,
+                glyph: "S".to_string(),
+                progress: Some((self.sysmon.latest.cpu_pct / 100.0).clamp(0.0, 1.0)),
+                accent: self.theme.accent,
+            },
         };
         Some(snap)
     }
@@ -577,6 +591,7 @@ impl NotchCore {
                 }
                 CardKind::Shelf => (180.0, 34.0, 17.0, 1.0),
                 CardKind::Audio => (180.0, 34.0, 17.0, 1.0),
+                CardKind::SysMon => (180.0, 34.0, 17.0, 1.0),
             };
 
             if secondary.is_some() {
@@ -640,6 +655,17 @@ impl NotchCore {
 
     pub fn is_visible(&self) -> bool {
         !(self.hidden_fullscreen && self.config.general.hide_in_fullscreen)
+    }
+
+    pub fn is_sysmon_active(&self) -> bool {
+        self.config.modules.system_monitor
+            && self.is_visible()
+            && self.hovered
+            && self.resolved_card() == CardKind::SysMon
+    }
+
+    pub fn apply_sysmon_sample(&mut self, sample: SysMonSample) {
+        self.sysmon.push_sample(sample);
     }
 
     pub fn apply_fullscreen(&mut self, fullscreen: bool) -> StateEffects {
@@ -1146,6 +1172,9 @@ impl NotchCore {
         }
         if !config.modules.file_shelf {
             self.shelf.clear();
+        }
+        if !config.modules.system_monitor {
+            self.sysmon.clear();
         }
         if !config.modules.notifications {
             if matches!(self.active_alert, Some(TransientAlert::Notification(_))) {

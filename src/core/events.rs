@@ -29,6 +29,7 @@ pub enum CardKind {
     Media,
     Timer,
     Audio,
+    SysMon,
     Activity,
     Shelf,
 }
@@ -169,6 +170,7 @@ pub enum PlatformEvent {
         payload: Option<ScriptOutputPayload>,
     },
     TimerTick,
+    SysMonTick,
     TrayToggleTimerRequested,
     ShelfDragState(bool),
     FilesDropped(Vec<PathBuf>),
