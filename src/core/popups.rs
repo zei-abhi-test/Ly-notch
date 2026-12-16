@@ -4,7 +4,7 @@ use crate::core::events::NotificationPill;
 use crate::core::state::SystemOsdKind;
 use crate::core::theme::RgbaColor;
 
-const MAX_QUEUED_POPUPS: usize = 8;
+const MAX_QUEUED_POPUPS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PopupPriority {
@@ -13,7 +13,7 @@ pub enum PopupPriority {
     Urgent = 1,
     /// P2: Privacy sensors ("Microphone in use") & hardware banners (Battery, Bluetooth, Volume OSD).
     HardwarePrivacy = 2,
-    /// P3: Windows toast notifications & live IPC attention banners.
+    /// P3: Windows toast notifications, due-task reminders & live IPC attention banners.
     Notification = 3,
     /// P4: Shelf saved confirmation toast (strict <= 3000ms).
     ShelfToast = 4,
@@ -23,6 +23,11 @@ pub enum PopupPriority {
 pub enum TransientAlert {
     SystemOsd(SystemOsdKind),
     Notification(NotificationPill),
+    TodoDue {
+        id: u64,
+        title: String,
+        due_label: String,
+    },
     DeviceBanner {
         title: String,
         subtitle: String,
@@ -43,31 +48,55 @@ impl TransientAlert {
             Self::SystemOsd(_) | Self::DeviceBanner { .. } | Self::PrivacyBanner { .. } => {
                 PopupPriority::HardwarePrivacy
             }
-            Self::Notification(_) => PopupPriority::Notification,
+            Self::Notification(_) | Self::TodoDue { .. } => PopupPriority::Notification,
         }
     }
 
-    pub fn duration_ms(&self) -> u32 {
+    pub fn is_interactive_banner(&self) -> bool {
+        matches!(self, Self::Notification(_) | Self::TodoDue { .. })
+    }
+
+    pub fn duration_ms_with_ttl(&self, notification_ttl_ms: u32) -> u32 {
+        let notif_ttl = notification_ttl_ms.clamp(1000, 30_000);
         match self {
             Self::SystemOsd(SystemOsdKind::ShelfSaved { .. }) => 3000,
             Self::SystemOsd(SystemOsdKind::Battery { .. }) => 3000,
             Self::SystemOsd(_) => 2200,
             Self::PrivacyBanner { .. } => 3000,
-            Self::Notification(_) => 4000,
+            Self::Notification(_) | Self::TodoDue { .. } => notif_ttl,
             Self::DeviceBanner { .. } => 3000,
         }
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PopupQueue {
     pub active: Option<TransientAlert>,
     pub queued: VecDeque<TransientAlert>,
+    pub notification_ttl_ms: u32,
+}
+
+impl Default for PopupQueue {
+    fn default() -> Self {
+        Self {
+            active: None,
+            queued: VecDeque::new(),
+            notification_ttl_ms: 5000,
+        }
+    }
 }
 
 impl PopupQueue {
+    pub fn pending_count(&self) -> usize {
+        self.queued.len()
+    }
+
+    pub fn duration_for(&self, alert: &TransientAlert) -> u32 {
+        alert.duration_ms_with_ttl(self.notification_ttl_ms)
+    }
+
     pub fn push(&mut self, alert: TransientAlert) -> Option<u32> {
-        let dur = alert.duration_ms();
+        let dur = self.duration_for(&alert);
         let incoming_prio = alert.priority();
 
         if let Some(current) = self.active.take() {
@@ -118,7 +147,7 @@ impl PopupQueue {
 
     pub fn advance(&mut self) -> Option<u32> {
         if let Some(next) = self.queued.pop_front() {
-            let dur = next.duration_ms();
+            let dur = self.duration_for(&next);
             self.active = Some(next);
             Some(dur)
         } else {
@@ -131,6 +160,16 @@ impl PopupQueue {
         self.queued
             .retain(|a| !matches!(a, TransientAlert::Notification(n) if n.id == id));
         if matches!(self.active, Some(TransientAlert::Notification(ref n)) if n.id == id) {
+            Some(self.advance())
+        } else {
+            None
+        }
+    }
+
+    pub fn remove_todo(&mut self, todo_id: u64) -> Option<Option<u32>> {
+        self.queued
+            .retain(|a| !matches!(a, TransientAlert::TodoDue { id, .. } if *id == todo_id));
+        if matches!(self.active, Some(TransientAlert::TodoDue { id, .. }) if id == todo_id) {
             Some(self.advance())
         } else {
             None
@@ -221,15 +260,44 @@ mod tests {
                 app: "Mail".into(),
                 title: "Hi".into(),
                 body: "Body".into(),
+                icon_bytes: None,
             }))
             .is_none());
 
-        assert_eq!(q.advance(), Some(4000));
+        assert_eq!(q.advance(), Some(5000));
         assert!(matches!(q.active, Some(TransientAlert::Notification(_))));
         assert_eq!(q.advance(), Some(3000));
         assert!(matches!(
             q.active,
             Some(TransientAlert::SystemOsd(SystemOsdKind::ShelfSaved { .. }))
         ));
+    }
+
+    #[test]
+    fn notifications_play_sequentially_in_fifo_order_for_5s() {
+        let mut q = PopupQueue::default();
+        for id in 1..=3 {
+            let alert = TransientAlert::Notification(NotificationPill {
+                id,
+                aumid: format!("App{id}"),
+                app: format!("App{id}"),
+                title: format!("Msg {id}"),
+                body: "Hello".into(),
+                icon_bytes: None,
+            });
+            let res = q.push(alert);
+            if id == 1 {
+                assert_eq!(res, Some(5000));
+            } else {
+                assert!(res.is_none());
+            }
+        }
+        assert_eq!(q.pending_count(), 2);
+        assert!(matches!(q.active, Some(TransientAlert::Notification(ref n)) if n.id == 1));
+        assert_eq!(q.advance(), Some(5000));
+        assert!(matches!(q.active, Some(TransientAlert::Notification(ref n)) if n.id == 2));
+        assert_eq!(q.advance(), Some(5000));
+        assert!(matches!(q.active, Some(TransientAlert::Notification(ref n)) if n.id == 3));
+        assert_eq!(q.advance(), None);
     }
 }

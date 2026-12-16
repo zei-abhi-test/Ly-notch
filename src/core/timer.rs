@@ -149,6 +149,27 @@ impl FocusTimer {
         }
     }
 
+    /// Adjust countdown minutes via mouse wheel while paused/idle/completed.
+    pub fn adjust_minutes(&mut self, delta_mins: i32) -> bool {
+        if self.mode != TimerMode::Countdown || self.status == TimerStatus::Running || delta_mins == 0 {
+            return false;
+        }
+        let cur_mins = (self.remaining_ms / 60_000) as i32;
+        let next_mins = (cur_mins + delta_mins).clamp(1, 180) as u64;
+        let next_ms = next_mins * 60_000;
+        if next_ms == self.total_ms && next_ms == self.remaining_ms && !self.alert_active {
+            return false;
+        }
+        self.alert_active = false;
+        if self.status == TimerStatus::Completed {
+            self.status = TimerStatus::Idle;
+        }
+        self.total_ms = next_ms;
+        self.remaining_ms = next_ms;
+        self.base_ms = next_ms;
+        true
+    }
+
     pub fn dismiss_alert(&mut self) {
         self.alert_active = false;
         if self.status == TimerStatus::Completed {
@@ -285,5 +306,18 @@ mod tests {
         assert_eq!(timer.recommended_tick_ms(), Some(100));
         assert!(!timer.sync(t0 + Duration::from_millis(12_340)));
         assert_eq!(timer.formatted(), "00:12.3");
+    }
+
+    #[test]
+    fn wheel_adjust_minutes_works_only_when_paused_countdown() {
+        let t0 = Instant::now();
+        let mut timer = FocusTimer::new_countdown(25 * 60);
+        assert!(timer.adjust_minutes(5));
+        assert_eq!(timer.formatted(), "30:00");
+        assert!(timer.adjust_minutes(-10));
+        assert_eq!(timer.formatted(), "20:00");
+
+        timer.toggle_start_pause(t0);
+        assert!(!timer.adjust_minutes(1));
     }
 }

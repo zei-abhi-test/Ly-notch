@@ -94,6 +94,18 @@ pub struct AudioOutputDevice {
     pub is_bluetooth: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioSessionInfo {
+    pub pid: u32,
+    pub session_id: String,
+    pub name: String,
+    pub exe_path: String,
+    pub volume: f32,
+    pub muted: bool,
+    pub is_system_sounds: bool,
+    pub routed_device_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum UiAction {
     SelectCard(CardKind),
@@ -108,7 +120,14 @@ pub enum UiAction {
     TimerAddMinute,
     TimerToggleMode,
     TimerSetPreset(u32),
+    TimerAdjustMinutes(i32),
     TimerDismissAlert,
+    OpenAddTodoDialog,
+    TodoToggle(usize),
+    TodoDelete(usize),
+    TodoScrollDelta(i16),
+    TodoDoneFromAlert(u64),
+    TodoSnoozeFromAlert(u64),
     ShelfClear,
     ShelfRemove(usize),
     ShelfStartDragOut(Option<usize>),
@@ -121,6 +140,11 @@ pub enum UiAction {
     VolumeSetLevel(f32),
     VolumeMuteToggle,
     SelectAudioDevice(usize),
+    AppVolumeSet { pid: u32, level: f32 },
+    AppMuteToggle(u32),
+    AppCycleRoute(u32),
+    AudioMixerScrollDelta(i16),
+    OpenWindowsAudioMixer,
     MicMuteToggle,
     OpenLink(usize),
     DeleteLink(usize),
@@ -150,6 +174,16 @@ pub enum PlatformCommand {
     ToggleMicMute,
     LaunchLink(LinkShortcutConfig),
     SaveConfigLinks,
+    OpenAddTodoDialog,
+    SaveTodosDisk,
+    SetAppVolume { pid: u32, level: f32 },
+    ToggleAppMute(u32),
+    SetAppAudioRoute {
+        pid: u32,
+        device_id: Option<String>,
+    },
+    RefreshAudioSessions,
+    OpenWindowsAudioMixer,
     RefreshWeather,
     OpenAddLinkDialog,
     DismissNotification(u32),
@@ -168,6 +202,7 @@ pub struct NotificationPill {
     pub app: String,
     pub title: String,
     pub body: String,
+    pub icon_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -220,6 +255,7 @@ pub enum PlatformEvent {
         muted: bool,
     },
     AudioDeviceListUpdated(Vec<AudioOutputDevice>),
+    AudioSessionsUpdated(Vec<AudioSessionInfo>),
     BrightnessChanged(u8),
     CapsLockChanged(bool),
     PowerStatusChanged {
@@ -243,7 +279,13 @@ pub enum PlatformEvent {
     TimerTick,
     SysMonTick,
     LinkSaved(LinkShortcutConfig),
+    TodoAdded {
+        title: String,
+        due_epoch_secs: Option<i64>,
+        due_label: String,
+    },
     TrayToggleTimerRequested,
+    TrayEnableNotificationsRequested,
     ShelfDragState(bool),
     FilesDropped(Vec<PathBuf>),
     ClipboardChanged,
