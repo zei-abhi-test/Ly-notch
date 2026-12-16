@@ -50,6 +50,7 @@ pub struct GeneralConfig {
     pub hide_in_fullscreen: bool,
     pub top_margin: i32,
     pub titlebar_dodge: bool,
+    pub auto_collapse_on_link_open: bool,
 }
 
 impl Default for GeneralConfig {
@@ -59,6 +60,7 @@ impl Default for GeneralConfig {
             hide_in_fullscreen: true,
             top_margin: 0,
             titlebar_dodge: true,
+            auto_collapse_on_link_open: true,
         }
     }
 }
@@ -131,6 +133,7 @@ pub struct ModulesConfig {
     pub timer: bool,
     pub ipc: bool,
     pub system_monitor: bool,
+    pub links: bool,
 }
 
 impl Default for ModulesConfig {
@@ -145,8 +148,21 @@ impl Default for ModulesConfig {
             timer: true,
             ipc: true,
             system_monitor: true,
+            links: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct LinkShortcutConfig {
+    pub id: String,
+    pub label: String,
+    pub url: String,
+    pub browser_name: String,
+    pub browser_exe: String,
+    pub browser_args: Vec<String>,
+    pub accent: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -179,6 +195,7 @@ pub struct NotchConfig {
     pub theme: ThemeToml,
     pub modules: ModulesConfig,
     pub script_modules: Vec<ScriptModuleConfig>,
+    pub links: Vec<LinkShortcutConfig>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,6 +209,7 @@ pub enum ModuleKind {
     Timer,
     Ipc,
     SystemMonitor,
+    Links,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -215,6 +233,7 @@ pub fn diff_modules(old: &ModulesConfig, new: &ModulesConfig) -> ModuleDiff {
         (ModuleKind::Timer, old.timer, new.timer),
         (ModuleKind::Ipc, old.ipc, new.ipc),
         (ModuleKind::SystemMonitor, old.system_monitor, new.system_monitor),
+        (ModuleKind::Links, old.links, new.links),
     ];
 
     let mut diff = ModuleDiff::default();
@@ -329,5 +348,23 @@ notifications = true
         let diff = diff_modules(&cfg, &cfg);
         assert!(diff.enabled.is_empty());
         assert!(diff.disabled.is_empty());
+    }
+
+    #[test]
+    fn parses_browser_pinned_links_toml() {
+        let raw = r##"
+[[links]]
+id = "work-gmail"
+label = "Work Gmail"
+url = "https://mail.google.com"
+browser_name = "Google Chrome"
+browser_exe = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+browser_args = ["--profile-directory=Profile 1"]
+accent = "#4285F4"
+"##;
+        let cfg = parse_config(raw).expect("valid links toml");
+        assert_eq!(cfg.links.len(), 1);
+        assert_eq!(cfg.links[0].label, "Work Gmail");
+        assert_eq!(cfg.links[0].browser_args, vec!["--profile-directory=Profile 1"]);
     }
 }

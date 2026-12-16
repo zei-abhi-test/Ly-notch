@@ -1,11 +1,14 @@
 pub mod audio_devices;
 pub mod audio_loopback;
+pub mod browsers;
 pub mod config_watcher;
 pub mod display;
 pub mod drop_shelf;
 pub mod fullscreen;
 pub mod input;
 pub mod ipc;
+pub mod launcher;
+pub mod link_dialog;
 pub mod media_smtc;
 pub mod notifications;
 pub mod privacy;
