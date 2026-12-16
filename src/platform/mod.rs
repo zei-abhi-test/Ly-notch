@@ -14,6 +14,7 @@ pub mod launcher;
 pub mod link_dialog;
 pub mod media_smtc;
 pub mod notifications;
+pub mod os_caps;
 pub mod privacy;
 pub mod scripts;
 pub mod sysmon;

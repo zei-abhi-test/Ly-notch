@@ -1,9 +1,10 @@
 use std::collections::HashMap;
-use std::mem::ManuallyDrop;
+use std::ffi::c_void;
+use std::mem::{size_of, ManuallyDrop};
 use std::time::Instant;
 
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
     D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
@@ -12,21 +13,19 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_LARGE,
     D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_BRUSH_PROPERTIES, D2D1_DASH_STYLE_DASH, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
-    ID2D1Bitmap, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1,
-    ID2D1Geometry, ID2D1Image, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_BRUSH_PROPERTIES, D2D1_DASH_STYLE_DASH,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1Bitmap, ID2D1Bitmap1,
+    ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1Geometry, ID2D1Image,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, ID3D11Device,
-};
-use windows::Win32::Graphics::DirectComposition::{
-    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteInlineObject, IDWriteTextFormat,
@@ -37,19 +36,19 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
     DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
-};
-use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2, DXGI_PRESENT,
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    HBITMAP, HDC, HGDIOBJ,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapSource, IWICImagingFactory,
     WICConvertBitmapSource, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 use windows::core::{w, Interface, Result};
 
 use crate::core::calendar::build_month_cells;
@@ -88,7 +87,35 @@ enum TransportGlyph {
     Next,
 }
 
+struct LayeredSurface {
+    target_bitmap: ID2D1Bitmap1,
+    staging_bitmap: ID2D1Bitmap1,
+    mem_dc: HDC,
+    dib_bitmap: HBITMAP,
+    old_obj: HGDIOBJ,
+    dib_bits: *mut u8,
+    width_px: u32,
+    height_px: u32,
+}
+
+impl Drop for LayeredSurface {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.mem_dc.is_invalid() {
+                if !self.old_obj.is_invalid() {
+                    let _ = SelectObject(self.mem_dc, self.old_obj);
+                }
+                let _ = DeleteDC(self.mem_dc);
+            }
+            if !self.dib_bitmap.is_invalid() {
+                let _ = DeleteObject(self.dib_bitmap);
+            }
+        }
+    }
+}
+
 pub struct Renderer {
+    hwnd: HWND,
     _d3d_device: ID3D11Device,
     d2d_factory: ID2D1Factory1,
     _d2d_device: ID2D1Device,
@@ -115,12 +142,7 @@ pub struct Renderer {
     dashed_stroke: Option<ID2D1StrokeStyle>,
     shelf_thumbs: Vec<(u64, ID2D1Bitmap1)>,
     icon_cache: HashMap<String, Option<ID2D1Bitmap1>>,
-    swap_chain: IDXGISwapChain1,
-    frame_waitable: HANDLE,
-    target_bitmap: Option<ID2D1Bitmap1>,
-    dcomp_device: IDCompositionDevice,
-    _dcomp_target: IDCompositionTarget,
-    _dcomp_visual: IDCompositionVisual,
+    surface: Option<LayeredSurface>,
     bg_brush: ID2D1SolidColorBrush,
     border_brush: ID2D1SolidColorBrush,
     accent_brush: ID2D1SolidColorBrush,
@@ -141,7 +163,7 @@ impl Renderer {
         theme: &ThemeConfig,
     ) -> Result<Self> {
         let mut d3d_device = None;
-        unsafe {
+        let hw_res = unsafe {
             D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
@@ -152,39 +174,25 @@ impl Renderer {
                 Some(&mut d3d_device),
                 None,
                 None,
-            )?;
+            )
+        };
+        if hw_res.is_err() {
+            unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d_device),
+                    None,
+                    None,
+                )?;
+            }
         }
         let d3d_device = d3d_device.expect("D3D11CreateDevice returned None");
         let dxgi_device: IDXGIDevice = d3d_device.cast()?;
-
-        let adapter = unsafe { dxgi_device.GetAdapter()? };
-        let dxgi_factory: IDXGIFactory2 = unsafe { adapter.GetParent()? };
-
-        let swap_desc = DXGI_SWAP_CHAIN_DESC1 {
-            Width: width_px.max(1),
-            Height: height_px.max(1),
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            Stereo: false.into(),
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-            BufferCount: 2,
-            Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
-        };
-
-        let swap_chain =
-            unsafe { dxgi_factory.CreateSwapChainForComposition(&dxgi_device, &swap_desc, None)? };
-
-        let swap_chain2: IDXGISwapChain2 = swap_chain.cast()?;
-        unsafe {
-            swap_chain2.SetMaximumFrameLatency(1)?;
-        }
-        let frame_waitable = unsafe { swap_chain2.GetFrameLatencyWaitableObject() };
 
         let factory_opts = D2D1_FACTORY_OPTIONS::default();
         let d2d_factory: ID2D1Factory1 = unsafe {
@@ -304,19 +312,10 @@ impl Renderer {
         let wic_factory: IWICImagingFactory =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
 
-        let target_bitmap = create_target_bitmap(&d2d_context, &swap_chain, dpi)?;
+        let surface = create_layered_surface(&d2d_context, width_px, height_px, dpi)?;
         unsafe {
-            d2d_context.SetTarget(&target_bitmap);
+            d2d_context.SetTarget(&surface.target_bitmap);
             d2d_context.SetDpi(dpi, dpi);
-        }
-
-        let dcomp_device: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_device)? };
-        let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(hwnd, true)? };
-        let dcomp_visual = unsafe { dcomp_device.CreateVisual()? };
-        unsafe {
-            dcomp_visual.SetContent(&swap_chain)?;
-            dcomp_target.SetRoot(&dcomp_visual)?;
-            dcomp_device.Commit()?;
         }
 
         let bg_brush = create_brush(&d2d_context, theme.background)?;
@@ -333,6 +332,7 @@ impl Renderer {
         let dashed_stroke = unsafe { d2d_base_factory.CreateStrokeStyle(&dash_props, None).ok() };
 
         Ok(Self {
+            hwnd,
             _d3d_device: d3d_device,
             d2d_factory,
             _d2d_device: d2d_device,
@@ -359,12 +359,7 @@ impl Renderer {
             dashed_stroke,
             shelf_thumbs: Vec::new(),
             icon_cache: HashMap::new(),
-            swap_chain,
-            frame_waitable,
-            target_bitmap: Some(target_bitmap),
-            dcomp_device,
-            _dcomp_target: dcomp_target,
-            _dcomp_visual: dcomp_visual,
+            surface: Some(surface),
             bg_brush,
             border_brush,
             accent_brush,
@@ -375,10 +370,6 @@ impl Renderer {
             height_px,
             dpi,
         })
-    }
-
-    pub fn frame_waitable(&self) -> HANDLE {
-        self.frame_waitable
     }
 
     pub fn has_active_transitions(&self) -> bool {
@@ -540,25 +531,15 @@ impl Renderer {
         unsafe {
             self.d2d_context.SetTarget(None::<&ID2D1Image>);
         }
-        self.target_bitmap = None;
+        self.surface = None;
 
+        let new_surface = create_layered_surface(&self.d2d_context, width_px, height_px, dpi)?;
         unsafe {
-            self.swap_chain.ResizeBuffers(
-                2,
-                width_px,
-                height_px,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-            )?;
-        }
-
-        let bitmap = create_target_bitmap(&self.d2d_context, &self.swap_chain, dpi)?;
-        unsafe {
-            self.d2d_context.SetTarget(&bitmap);
+            self.d2d_context.SetTarget(&new_surface.target_bitmap);
             self.d2d_context.SetDpi(dpi, dpi);
         }
 
-        self.target_bitmap = Some(bitmap);
+        self.surface = Some(new_surface);
         self.width_px = width_px;
         self.height_px = height_px;
         self.dpi = dpi;
@@ -782,10 +763,56 @@ impl Renderer {
             }
 
             self.d2d_context.EndDraw(None, None)?;
-            self.swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
-            self.dcomp_device.Commit()?;
+            self.present_layered()?;
         }
 
+        Ok(())
+    }
+
+    fn present_layered(&self) -> Result<()> {
+        let Some(ref surface) = self.surface else {
+            return Ok(());
+        };
+        unsafe {
+            surface
+                .staging_bitmap
+                .CopyFromBitmap(None, &surface.target_bitmap, None)?;
+            let mapped = surface.staging_bitmap.Map(D2D1_MAP_OPTIONS_READ)?;
+            let row_bytes = (surface.width_px * 4) as usize;
+            let src_pitch = mapped.pitch as usize;
+            for row in 0..(surface.height_px as usize) {
+                std::ptr::copy_nonoverlapping(
+                    mapped.bits.add(row * src_pitch),
+                    surface.dib_bits.add(row * row_bytes),
+                    row_bytes,
+                );
+            }
+            let unmap_res = surface.staging_bitmap.Unmap();
+            unmap_res?;
+
+            let sz = SIZE {
+                cx: surface.width_px as i32,
+                cy: surface.height_px as i32,
+            };
+            let src_pt = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(
+                self.hwnd,
+                HDC::default(),
+                None,
+                Some(&sz),
+                surface.mem_dc,
+                Some(&src_pt),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )?;
+        }
         Ok(())
     }
 
@@ -4553,16 +4580,6 @@ impl Renderer {
     }
 }
 
-impl Drop for Renderer {
-    fn drop(&mut self) {
-        if !self.frame_waitable.is_invalid() {
-            unsafe {
-                let _ = CloseHandle(self.frame_waitable);
-            }
-        }
-    }
-}
-
 fn decode_wic_bitmap_and_accent(
     wic: &IWICImagingFactory,
     ctx: &ID2D1DeviceContext,
@@ -4690,13 +4707,19 @@ unsafe fn configure_ellipsis_trimming(factory: &IDWriteFactory, fmt: &IDWriteTex
     }
 }
 
-fn create_target_bitmap(
+fn create_layered_surface(
     ctx: &ID2D1DeviceContext,
-    swap_chain: &IDXGISwapChain1,
+    width_px: u32,
+    height_px: u32,
     dpi: f32,
-) -> Result<ID2D1Bitmap1> {
-    let surface: IDXGISurface = unsafe { swap_chain.GetBuffer(0)? };
-    let bitmap_props = D2D1_BITMAP_PROPERTIES1 {
+) -> Result<LayeredSurface> {
+    let width_px = width_px.max(1);
+    let height_px = height_px.max(1);
+    let size = D2D_SIZE_U {
+        width: width_px,
+        height: height_px,
+    };
+    let target_props = D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
             alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
@@ -4706,7 +4729,66 @@ fn create_target_bitmap(
         bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
         colorContext: ManuallyDrop::new(None),
     };
-    unsafe { ctx.CreateBitmapFromDxgiSurface(&surface, Some(&bitmap_props)) }
+    let staging_props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: dpi,
+        dpiY: dpi,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        colorContext: ManuallyDrop::new(None),
+    };
+    let target_bitmap = unsafe { ctx.CreateBitmap(size, None, 0, &target_props)? };
+    let staging_bitmap = unsafe { ctx.CreateBitmap(size, None, 0, &staging_props)? };
+
+    let screen_dc = unsafe { GetDC(None) };
+    let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+    unsafe {
+        let _ = ReleaseDC(None, screen_dc);
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width_px as i32,
+            biHeight: -(height_px as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+    let dib_bitmap = unsafe {
+        match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) {
+            Ok(bmp) => bmp,
+            Err(err) => {
+                let _ = DeleteDC(mem_dc);
+                return Err(err);
+            }
+        }
+    };
+    if bits_ptr.is_null() {
+        unsafe {
+            let _ = DeleteDC(mem_dc);
+            let _ = DeleteObject(dib_bitmap);
+        }
+        return Err(windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY));
+    }
+    let old_obj = unsafe { SelectObject(mem_dc, dib_bitmap) };
+
+    Ok(LayeredSurface {
+        target_bitmap,
+        staging_bitmap,
+        mem_dc,
+        dib_bitmap,
+        old_obj,
+        dib_bits: bits_ptr as *mut u8,
+        width_px,
+        height_px,
+    })
 }
 
 fn create_brush(ctx: &ID2D1DeviceContext, color: RgbaColor) -> Result<ID2D1SolidColorBrush> {

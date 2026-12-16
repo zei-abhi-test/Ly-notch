@@ -1,13 +1,15 @@
 <#
 .SYNOPSIS
     Grants sparse MSIX package identity to an unpackaged LY-NOTCH debug/release build
-    so WinRT APIs like UserNotificationListener work during development.
+    so WinRT APIs like UserNotificationListener work on Windows 10 (2004+) and Windows 11.
 
 .DESCRIPTION
-    Prefers Microsoft's `winapp create-debug-identity` CLI when available, and otherwise
-    generates a temporary sparse AppxManifest.xml, builds an unsigned sparse MSIX using
-    Windows SDK `makeappx.exe`, signs it with a local dev certificate, and registers it
-    via `Add-AppxPackage -ExternalLocation`.
+    Supports Windows 10 PowerShell 5.1+ cleanly without requiring Windows 11-only tools:
+    1. Verifies OS build >= 19041 (Windows 10 2004+) and Developer Mode enabled.
+    2. Uses Microsoft's `winapp create-debug-identity` CLI when installed.
+    3. Otherwise generates a sparse AppxManifest.xml and either packs/signs via Windows SDK
+       (`makeappx.exe` + `signtool.exe`) OR registers directly via
+       `Add-AppxPackage -Register -ExternalLocation`.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts/setup-dev-identity.ps1
@@ -23,8 +25,24 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $TargetDir = Join-Path $RepoRoot "target\$Profile"
 $ExePath = Join-Path $TargetDir "ly-notch.exe"
 
+$OsVersion = [System.Environment]::OSVersion.Version
+if ($OsVersion.Major -lt 10 -or ($OsVersion.Major -eq 10 -and $OsVersion.Build -lt 19041)) {
+    Write-Host "Sparse package identity requires Windows 10 build 19041 (2004) or later (detected $($OsVersion.Major).$($OsVersion.Minor).$($OsVersion.Build))." -ForegroundColor Yellow
+    Write-Host "LY-NOTCH will continue running cleanly without toast notification capture." -ForegroundColor Yellow
+    exit 1
+}
+
+$AppModelKey = Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -ErrorAction SilentlyContinue
+if ($null -eq $AppModelKey -or $AppModelKey.AllowDevelopmentWithoutDevLicense -ne 1) {
+    Write-Host "Developer Mode is disabled on this PC." -ForegroundColor Yellow
+    Write-Host "To register sparse package identity:" -ForegroundColor Cyan
+    Write-Host "  - Windows 10: Settings -> Update & Security -> For developers -> turn ON 'Developer Mode'" -ForegroundColor White
+    Write-Host "  - Windows 11: Settings -> Privacy & security -> For developers -> turn ON 'Developer Mode'" -ForegroundColor White
+    exit 1
+}
+
 if (-not (Test-Path $ExePath)) {
-    throw "Binary not found at '$ExePath'. Run 'cargo build $(if ($Profile -eq 'release') {'--release '})--features notifications-winrt' first."
+    throw "Binary not found at '$ExePath'. Run 'cargo build $(if ($Profile -eq 'release') {'--release '})' first."
 }
 
 $winapp = Get-Command winapp -ErrorAction SilentlyContinue
@@ -36,17 +54,6 @@ if ($null -ne $winapp) {
         exit 0
     }
     throw "winapp create-debug-identity failed with exit code $LASTEXITCODE"
-}
-
-$MakeAppx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe" -ErrorAction SilentlyContinue |
-    Sort-Object FullName -Descending |
-    Select-Object -First 1
-$SignTool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
-    Sort-Object FullName -Descending |
-    Select-Object -First 1
-
-if ($null -eq $MakeAppx -or $null -eq $SignTool) {
-    throw "Neither 'winapp' CLI nor Windows 10/11 SDK (makeappx.exe / signtool.exe) was found."
 }
 
 $WorkDir = Join-Path $RepoRoot "target\sparse-identity"
@@ -89,26 +96,39 @@ $ManifestXml = @"
 </Package>
 "@
 
-Set-Content -Path $ManifestPath -Value $ManifestXml -Encoding UTF8
-
-& $MakeAppx.FullName pack /d $LayoutDir /p $MsixPath /nv /o | Out-Null
-
-$Cert = Get-ChildItem Cert:\CurrentUser\My |
-    Where-Object { $_.Subject -eq $Subject -and $_.EnhancedKeyUsageList.FriendlyName -contains "Code Signing" } |
-    Select-Object -First 1
-
-if ($null -eq $Cert) {
-    Write-Host "Creating local code-signing certificate '$Subject' in CurrentUser\My..." -ForegroundColor Yellow
-    $Cert = New-SelfSignedCertificate -Type Custom -Subject $Subject -KeyUsage DigitalSignature -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3") -CertStoreLocation "Cert:\CurrentUser\My"
-    $Store = New-Object System.Security.Cryptography.X509Certificates.X509Store("TrustedPeople", "CurrentUser")
-    $Store.Open("ReadWrite")
-    $Store.Add($Cert)
-    $Store.Close()
-}
-
-& $SignTool.FullName sign /fd SHA256 /sha1 $Cert.Thumbprint $MsixPath | Out-Null
+# Write UTF-8 without BOM so makeappx.exe and Add-AppxPackage on Windows 10 PS 5.1 parse cleanly.
+[System.IO.File]::WriteAllText($ManifestPath, $ManifestXml, [System.Text.UTF8Encoding]::new($false))
 
 Get-AppxPackage -Name "LyNotch.Dev" -ErrorAction SilentlyContinue | Remove-AppxPackage -ErrorAction SilentlyContinue
-Add-AppxPackage -Path $MsixPath -ExternalLocation $TargetDir -AllowUnsigned:$false
 
-Write-Host "Sparse identity registered for $ExePath. Enable 'notifications = true' in config.toml and launch via AppUserModelId or ly-notch.exe." -ForegroundColor Green
+$MakeAppx = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe" -ErrorAction SilentlyContinue |
+    Sort-Object FullName -Descending |
+    Select-Object -First 1
+$SignTool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+    Sort-Object FullName -Descending |
+    Select-Object -First 1
+
+if ($null -ne $MakeAppx -and $null -ne $SignTool) {
+    & $MakeAppx.FullName pack /d $LayoutDir /p $MsixPath /nv /o | Out-Null
+
+    $Cert = Get-ChildItem Cert:\CurrentUser\My |
+        Where-Object { $_.Subject -eq $Subject -and $_.EnhancedKeyUsageList.FriendlyName -contains "Code Signing" } |
+        Select-Object -First 1
+
+    if ($null -eq $Cert) {
+        Write-Host "Creating local code-signing certificate '$Subject' in CurrentUser\My..." -ForegroundColor Yellow
+        $Cert = New-SelfSignedCertificate -Type Custom -Subject $Subject -KeyUsage DigitalSignature -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3") -CertStoreLocation "Cert:\CurrentUser\My"
+        $Store = New-Object System.Security.Cryptography.X509Certificates.X509Store("TrustedPeople", "CurrentUser")
+        $Store.Open("ReadWrite")
+        $Store.Add($Cert)
+        $Store.Close()
+    }
+
+    & $SignTool.FullName sign /fd SHA256 /sha1 $Cert.Thumbprint $MsixPath | Out-Null
+    Add-AppxPackage -Path $MsixPath -ExternalLocation $TargetDir -AllowUnsigned:$false
+} else {
+    Write-Host "Windows SDK tools not found; registering loose sparse AppxManifest directly via Developer Mode..." -ForegroundColor Cyan
+    Add-AppxPackage -Register $ManifestPath -ExternalLocation $TargetDir
+}
+
+Write-Host "Sparse identity registered for $ExePath. Enable 'notifications = true' in config.toml and allow Notification Access in Windows Settings if prompted." -ForegroundColor Green

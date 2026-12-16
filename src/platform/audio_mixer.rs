@@ -122,7 +122,11 @@ pub struct AudioMixerManager {
 }
 
 impl AudioMixerManager {
-    pub fn start(hwnd: HWND, event_tx: Sender<PlatformEvent>) -> windows::core::Result<Self> {
+    pub fn start(
+        hwnd: HWND,
+        event_tx: Sender<PlatformEvent>,
+        is_windows_11: bool,
+    ) -> windows::core::Result<Self> {
         let stop_event = unsafe { CreateEventW(None, true, false, None)? };
         let wake_event = unsafe { CreateEventW(None, false, false, None)? };
         let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -140,6 +144,7 @@ impl AudioMixerManager {
                     HWND(hwnd_raw as *mut c_void),
                     cmd_rx,
                     event_tx,
+                    is_windows_11,
                 );
             })
             .expect("spawn audio mixer thread");
@@ -223,16 +228,42 @@ struct AudioPolicyClient {
 }
 
 impl AudioPolicyClient {
-    fn acquire() -> Option<Self> {
+    fn acquire(is_windows_11: bool) -> Option<Self> {
         let class_name = HSTRING::from("Windows.Media.Internal.AudioPolicyConfig");
-        for iid in [IID_AUDIO_POLICY_WIN11, IID_AUDIO_POLICY_WIN10] {
-            let unknown: IUnknown = unsafe { RoGetActivationFactory(&class_name) }.ok()?;
+        let unknown: IUnknown = match unsafe { RoGetActivationFactory(&class_name) } {
+            Ok(u) => u,
+            Err(err) => {
+                eprintln!(
+                    "ly-notch: RoGetActivationFactory(AudioPolicyConfig) failed: {err}; per-app routing will use Win Mixer fallback."
+                );
+                return None;
+            }
+        };
+        let candidates = if is_windows_11 {
+            [
+                ("Win11", IID_AUDIO_POLICY_WIN11),
+                ("Win10", IID_AUDIO_POLICY_WIN10),
+            ]
+        } else {
+            [
+                ("Win10", IID_AUDIO_POLICY_WIN10),
+                ("Win11", IID_AUDIO_POLICY_WIN11),
+            ]
+        };
+        let mut last_hr = HRESULT(0);
+        for (label, iid) in candidates {
             let mut target_ptr: *mut c_void = std::ptr::null_mut();
             let hr = unsafe { unknown.query(&iid, &mut target_ptr) };
             if hr.is_ok() && !target_ptr.is_null() {
                 return Some(Self { raw: target_ptr });
             }
+            last_hr = hr;
+            eprintln!("ly-notch: AudioPolicyConfig QueryInterface({label}) returned HRESULT(0x{:08x})", hr.0 as u32);
         }
+        eprintln!(
+            "ly-notch: AudioPolicyConfig unsupported on this build (last HRESULT=0x{:08x}); per-app routing will use Win Mixer fallback.",
+            last_hr.0 as u32
+        );
         None
     }
 
@@ -330,16 +361,14 @@ fn mixer_worker(
     hwnd: HWND,
     cmd_rx: Receiver<MixerCommand>,
     event_tx: Sender<PlatformEvent>,
+    is_windows_11: bool,
 ) {
     let ro_ok = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
 
     let enumerator: Option<IMMDeviceEnumerator> =
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok();
-    let policy = AudioPolicyClient::acquire();
-    if policy.is_none() {
-        eprintln!("ly-notch: AudioPolicyConfig unavailable on this Windows build; per-app routing will use Win Mixer fallback.");
-    }
+    let policy = AudioPolicyClient::acquire(is_windows_11);
 
     let mut mgrs: Vec<IAudioSessionManager2> = Vec::new();
     let mut notifiers: Vec<(IAudioSessionManager2, IAudioSessionNotification)> = Vec::new();

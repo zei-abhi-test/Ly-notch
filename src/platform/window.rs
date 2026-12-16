@@ -1,39 +1,34 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{
-    GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM,
-};
-use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRoundRectRgn, DeleteObject, ScreenToClient, SetWindowRgn, HBRUSH, HRGN,
-    RGN_OR,
-};
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Gdi::{ScreenToClient, HBRUSH};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     DragDetect, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS,
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
+    GetWindowDisplayAffinity, GetWindowLongPtrW, KillTimer, LoadCursorW, PeekMessageW,
     PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowDisplayAffinity,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE,
     HCURSOR, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE,
-    MB_ICONINFORMATION, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE, WM_APP, WM_CAPTURECHANGED, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_HOTKEY, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    MB_ICONINFORMATION, MSG, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_HIDE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CAPTURECHANGED,
+    WM_CLIPBOARDUPDATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_INPUT,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{w, Result};
 
 use crate::core::config::{parse_hotkey_spec, HotkeyCombo};
 use crate::core::events::PlatformEvent;
 use crate::platform::input::{read_raw_input, register_mouse_raw_input, RawInputEvent};
+use crate::platform::os_caps::cached_os_caps;
 use crate::platform::system_osd::handle_power_broadcast;
 use crate::platform::time::FrameClock;
 use crate::platform::tray::{TrayIcon, WM_APP_TRAY};
@@ -48,9 +43,6 @@ const SYSMON_TIMER_ID: usize = 5;
 const SHELF_FLASH_TIMER_ID: usize = 6;
 const WEATHER_TIMER_ID: usize = 7;
 
-type PhysRoundedRect = (i32, i32, i32, i32, i32);
-type CachedRgnKey = Option<(PhysRoundedRect, Option<PhysRoundedRect>)>;
-
 pub struct NotchWindow {
     pub hwnd: HWND,
     _tray: TrayIcon,
@@ -60,8 +52,6 @@ pub struct NotchWindow {
     releasing_capture: Cell<bool>,
     hotkey_registered: Cell<bool>,
     exclude_from_capture: Cell<bool>,
-    cached_rgn: Cell<CachedRgnKey>,
-    rgn_initialized: Cell<bool>,
     arrow_cursor: HCURSOR,
     hand_cursor: HCURSOR,
 }
@@ -90,15 +80,16 @@ impl NotchWindow {
         let ex_style = WS_EX_TOPMOST
             | WS_EX_TOOLWINDOW
             | WS_EX_NOACTIVATE
-            | WS_EX_NOREDIRECTIONBITMAP
+            | WS_EX_LAYERED
             | WS_EX_TRANSPARENT;
 
+        // Created without WS_VISIBLE so UpdateLayeredWindow + ShowWindow commit cleanly before SetWindowDisplayAffinity.
         let hwnd = unsafe {
             CreateWindowExW(
                 ex_style,
                 class_name,
                 w!("LY-NOTCH"),
-                WS_POPUP | WS_VISIBLE,
+                WS_POPUP,
                 x,
                 y,
                 width,
@@ -121,9 +112,7 @@ impl NotchWindow {
             active_sysmon_timer: Cell::new(false),
             releasing_capture: Cell::new(false),
             hotkey_registered: Cell::new(false),
-            exclude_from_capture: Cell::new(true),
-            cached_rgn: Cell::new(None),
-            rgn_initialized: Cell::new(false),
+            exclude_from_capture: Cell::new(false),
             arrow_cursor,
             hand_cursor,
         })
@@ -176,36 +165,8 @@ impl NotchWindow {
         }
     }
 
-    /// Clip the OS HWND hit region strictly to the visible pill (+ optional detached bubble)
-    /// so transparent space beside the pill passes mouse clicks directly to apps underneath.
-    pub fn sync_hit_region(&self, key: CachedRgnKey) {
-        if self.rgn_initialized.get() && self.cached_rgn.get() == key {
-            return;
-        }
-        self.rgn_initialized.set(true);
-        self.cached_rgn.set(key);
-
-        unsafe {
-            let Some((main, bubble)) = key else {
-                let _ = SetWindowRgn(self.hwnd, HRGN::default(), false);
-                return;
-            };
-            let main_rgn =
-                CreateRoundRectRgn(main.0, main.1, main.2, main.3, main.4, main.4);
-            if main_rgn.is_invalid() {
-                return;
-            }
-            if let Some(b) = bubble {
-                let b_rgn = CreateRoundRectRgn(b.0, b.1, b.2, b.3, b.4, b.4);
-                if !b_rgn.is_invalid() {
-                    let _ = CombineRgn(main_rgn, main_rgn, b_rgn, RGN_OR);
-                    let _ = DeleteObject(b_rgn);
-                }
-            }
-            if SetWindowRgn(self.hwnd, main_rgn, false) == 0 {
-                let _ = DeleteObject(main_rgn);
-            }
-        }
+    pub fn show_noactivate(&self) {
+        self.assert_topmost();
     }
 
     pub fn stop_all_timers(&self) {
@@ -261,8 +222,10 @@ impl NotchWindow {
     }
 
     pub fn set_capture_exclusion(&self, exclude: bool) {
-        self.exclude_from_capture.set(exclude);
-        apply_capture_exclusion(self.hwnd, exclude);
+        let supported = cached_os_caps().supports_exclude_from_capture;
+        let effective = exclude && supported;
+        self.exclude_from_capture.set(effective);
+        apply_capture_exclusion(self.hwnd, effective);
     }
 
     pub fn assert_topmost(&self) {
@@ -282,7 +245,7 @@ impl NotchWindow {
     pub fn set_visible(&self, visible: bool) {
         if visible {
             self.assert_topmost();
-            // Re-apply display affinity when restoring from SW_HIDE so Windows 11 honors capture exclusion.
+            // Reset WDA_NONE -> WDA_EXCLUDEFROMCAPTURE when restoring from SW_HIDE across Win10/11.
             apply_capture_exclusion(self.hwnd, self.exclude_from_capture.get());
         } else {
             unsafe {
@@ -413,6 +376,7 @@ pub trait NotchAppHandler {
     fn is_pointer_cursor(&self) -> bool;
     fn is_user_hidden(&self) -> bool;
     fn is_capture_excluded(&self) -> bool;
+    fn capture_exclusion_supported(&self) -> bool;
     fn notification_tray_hint(&self) -> Option<&'static str>;
 }
 
@@ -426,6 +390,7 @@ struct LoopBridge {
     pointer_cursor: unsafe fn(*mut c_void) -> bool,
     user_hidden: unsafe fn(*const c_void) -> bool,
     capture_excluded: unsafe fn(*const c_void) -> bool,
+    capture_supported: unsafe fn(*const c_void) -> bool,
     notif_hint: unsafe fn(*const c_void) -> Option<&'static str>,
 }
 
@@ -457,6 +422,10 @@ unsafe fn capture_excluded_trampoline<H: NotchAppHandler>(ptr: *const c_void) ->
     unsafe { &*(ptr as *const H) }.is_capture_excluded()
 }
 
+unsafe fn capture_supported_trampoline<H: NotchAppHandler>(ptr: *const c_void) -> bool {
+    unsafe { &*(ptr as *const H) }.capture_exclusion_supported()
+}
+
 unsafe fn notif_hint_trampoline<H: NotchAppHandler>(ptr: *const c_void) -> Option<&'static str> {
     unsafe { &*(ptr as *const H) }.notification_tray_hint()
 }
@@ -471,11 +440,7 @@ impl Drop for NotchWindow {
     }
 }
 
-pub fn run_event_loop<H: NotchAppHandler>(
-    window: &NotchWindow,
-    frame_waitable: HANDLE,
-    handler: &mut H,
-) {
+pub fn run_event_loop<H: NotchAppHandler>(window: &NotchWindow, handler: &mut H) {
     let mut bridge = LoopBridge {
         handler: (handler as *mut H) as *mut c_void,
         window: window as *const NotchWindow,
@@ -486,6 +451,7 @@ pub fn run_event_loop<H: NotchAppHandler>(
         pointer_cursor: pointer_cursor_trampoline::<H>,
         user_hidden: user_hidden_trampoline::<H>,
         capture_excluded: capture_excluded_trampoline::<H>,
+        capture_supported: capture_supported_trampoline::<H>,
         notif_hint: notif_hint_trampoline::<H>,
     };
     unsafe {
@@ -526,21 +492,18 @@ pub fn run_event_loop<H: NotchAppHandler>(
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            let _ = DwmFlush();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    break 'main;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
 
-        let wait_res = unsafe {
-            MsgWaitForMultipleObjectsEx(
-                Some(&[frame_waitable]),
-                INFINITE,
-                QS_ALLINPUT,
-                MWMO_INPUTAVAILABLE,
-            )
-        };
-
-        if wait_res == WAIT_OBJECT_0 {
-            let dt = clock.tick();
-            is_animating = handler.on_frame(dt);
-        }
+        let dt = clock.tick();
+        is_animating = handler.on_frame(dt);
     }
 
     unsafe {
@@ -738,18 +701,23 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_TRAY => {
             if (lparam.0 as u32) == WM_RBUTTONUP {
-                let (hidden, exclude_cap, notif_hint) = get_bridge(hwnd)
+                let (hidden, exclude_cap, cap_supported, notif_hint) = get_bridge(hwnd)
                     .map(|b| unsafe {
                         (
                             (b.user_hidden)(b.handler as *const c_void),
                             (b.capture_excluded)(b.handler as *const c_void),
+                            (b.capture_supported)(b.handler as *const c_void),
                             (b.notif_hint)(b.handler as *const c_void),
                         )
                     })
-                    .unwrap_or((false, true, None));
-                if let Some(event) =
-                    TrayIcon::show_context_menu(hwnd, hidden, exclude_cap, notif_hint)
-                {
+                    .unwrap_or((false, false, false, None));
+                if let Some(event) = TrayIcon::show_context_menu(
+                    hwnd,
+                    hidden,
+                    exclude_cap,
+                    cap_supported,
+                    notif_hint,
+                ) {
                     emit_event(hwnd, event);
                 }
             }
@@ -807,6 +775,18 @@ fn emit_wake(hwnd: HWND) {
 }
 
 pub fn apply_capture_exclusion(hwnd: HWND, exclude: bool) -> bool {
+    let supported = cached_os_caps().supports_exclude_from_capture;
+    if exclude && !supported {
+        let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
+        eprintln!(
+            "ly-notch: WDA_EXCLUDEFROMCAPTURE requires Windows 10 build 19041+ (2004); keeping WDA_NONE."
+        );
+        return false;
+    }
+
+    if exclude {
+        let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
+    }
     let affinity = if exclude {
         WDA_EXCLUDEFROMCAPTURE
     } else {
@@ -821,6 +801,13 @@ pub fn apply_capture_exclusion(hwnd: HWND, exclude: bool) -> bool {
         );
         false
     } else {
+        let mut actual = 0u32;
+        if unsafe { GetWindowDisplayAffinity(hwnd, &mut actual) }.is_ok() {
+            eprintln!(
+                "ly-notch: GetWindowDisplayAffinity = 0x{:02x} (expected 0x{:02x})",
+                actual, affinity.0
+            );
+        }
         true
     }
 }
