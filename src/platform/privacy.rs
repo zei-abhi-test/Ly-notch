@@ -4,9 +4,10 @@ use std::thread::{self, JoinHandle};
 
 use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Media::Audio::{
-    eCapture, AudioSessionStateActive, IAudioSessionControl, IAudioSessionEvents,
-    IAudioSessionEvents_Impl, IAudioSessionManager2, IAudioSessionNotification,
-    IAudioSessionNotification_Impl, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    eCapture, AudioSessionStateActive, IAudioSessionControl, IAudioSessionControl2,
+    IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
+    IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDeviceEnumerator,
+    MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -16,9 +17,12 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_NOTIFY, KEY_READ, REG_NOTIFY_CHANGE_LAST_SET, REG_QWORD, REG_VALUE_TYPE,
 };
 use windows::Win32::System::SystemInformation::{GetSystemTimeAsFileTime, GetTickCount64};
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
+use windows::Win32::System::Threading::{
+    CreateEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects,
+    INFINITE, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-use windows::core::{implement, w, GUID, PCWSTR, PWSTR};
+use windows::core::{implement, w, Interface, GUID, PCWSTR, PWSTR};
 
 use crate::core::events::PlatformEvent;
 use crate::platform::window::WM_APP_WAKE;
@@ -152,7 +156,7 @@ fn privacy_worker(stop_event: HANDLE, hwnd: HWND, event_tx: Sender<PlatformEvent
         }
     }
 
-    let mut last_state = (false, false);
+    let mut last_state: (bool, bool, Option<String>) = (false, false, None);
     let mut registered_sessions: Vec<(IAudioSessionControl, IAudioSessionEvents)> = Vec::new();
 
     loop {
@@ -163,15 +167,20 @@ fn privacy_worker(stop_event: HANDLE, hwnd: HWND, event_tx: Sender<PlatformEvent
         unregister_sessions(&mut registered_sessions);
         let boot_ft = os_boot_filetime();
         let camera = is_consent_store_active(WEBCAM_SUBKEY, boot_ft);
-        let mic = has_any_active_capture_session(
+        let (mic, mic_app) = has_any_active_capture_session(
             &capture_managers,
             audio_event,
             &mut registered_sessions,
         );
 
-        if (camera, mic) != last_state {
-            last_state = (camera, mic);
-            let _ = event_tx.send(PlatformEvent::PrivacyChanged { camera, mic });
+        let next_state = (camera, mic, mic_app);
+        if next_state != last_state {
+            last_state = next_state.clone();
+            let _ = event_tx.send(PlatformEvent::PrivacyChanged {
+                camera: next_state.0,
+                mic: next_state.1,
+                mic_app: next_state.2,
+            });
             unsafe {
                 let _ = PostMessageW(hwnd, WM_APP_WAKE, WPARAM(0), LPARAM(0));
             }
@@ -365,8 +374,9 @@ fn has_any_active_capture_session(
     managers: &[IAudioSessionManager2],
     signal_event: HANDLE,
     registered: &mut Vec<(IAudioSessionControl, IAudioSessionEvents)>,
-) -> bool {
+) -> (bool, Option<String>) {
     let mut any_active = false;
+    let mut active_app = None;
     for mgr in managers {
         let Ok(enumerator) = (unsafe { mgr.GetSessionEnumerator() }) else {
             continue;
@@ -385,11 +395,67 @@ fn has_any_active_capture_session(
             if let Ok(state) = unsafe { session.GetState() } {
                 if state == AudioSessionStateActive {
                     any_active = true;
+                    if active_app.is_none() {
+                        active_app = query_session_app_name(&session);
+                    }
                 }
             }
         }
     }
-    any_active
+    (any_active, active_app)
+}
+
+fn query_session_app_name(session: &IAudioSessionControl) -> Option<String> {
+    let ctrl2: IAudioSessionControl2 = session.cast().ok()?;
+    let pid = unsafe { ctrl2.GetProcessId().ok()? };
+    if pid == 0 {
+        return None;
+    }
+    let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = CloseHandle(proc_handle);
+    }
+    if !ok || len == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    let stem = std::path::Path::new(&path)
+        .file_stem()
+        .and_then(|s| s.to_str())?
+        .trim();
+    if stem.is_empty() {
+        return None;
+    }
+    let lower = stem.to_ascii_lowercase();
+    let nice = match lower.as_str() {
+        "discord" | "discordptb" | "discordcanary" => "Discord".to_string(),
+        "chrome" => "Chrome".to_string(),
+        "brave" => "Brave".to_string(),
+        "msedge" => "Edge".to_string(),
+        "firefox" => "Firefox".to_string(),
+        "teams" | "ms-teams" => "Teams".to_string(),
+        "zoom" => "Zoom".to_string(),
+        "obs64" | "obs32" => "OBS".to_string(),
+        _ => {
+            let mut chars = stem.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => return None,
+            }
+        }
+    };
+    Some(nice)
 }
 
 #[cfg(test)]

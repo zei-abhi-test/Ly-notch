@@ -1,4 +1,7 @@
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+
+use crate::core::calendar::CalendarDate;
 
 pub const MAX_DT_SECS: f32 = 0.033;
 
@@ -38,5 +41,14 @@ impl FrameClock {
         self.last_ticks = now;
         let dt = (delta / self.freq) as f32;
         dt.min(MAX_DT_SECS)
+    }
+}
+
+pub fn local_calendar_date() -> CalendarDate {
+    let st = unsafe { GetLocalTime() };
+    CalendarDate {
+        year: st.wYear as i32,
+        month: st.wMonth.clamp(1, 12) as u8,
+        day: st.wDay.clamp(1, 31) as u8,
     }
 }

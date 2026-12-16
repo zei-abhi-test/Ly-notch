@@ -44,6 +44,7 @@ const FOCUS_TIMER_ID: usize = 3;
 const MEDIA_TIMER_ID: usize = 4;
 const SYSMON_TIMER_ID: usize = 5;
 const SHELF_FLASH_TIMER_ID: usize = 6;
+const WEATHER_TIMER_ID: usize = 7;
 
 type PhysRoundedRect = (i32, i32, i32, i32, i32);
 type CachedRgnKey = Option<(PhysRoundedRect, Option<PhysRoundedRect>)>;
@@ -211,10 +212,21 @@ impl NotchWindow {
             let _ = KillTimer(self.hwnd, MEDIA_TIMER_ID);
             let _ = KillTimer(self.hwnd, SYSMON_TIMER_ID);
             let _ = KillTimer(self.hwnd, SHELF_FLASH_TIMER_ID);
+            let _ = KillTimer(self.hwnd, WEATHER_TIMER_ID);
         }
         self.active_focus_interval.set(None);
         self.active_media_timer.set(false);
         self.active_sysmon_timer.set(false);
+    }
+
+    pub fn sync_weather_timer(&self, enable: bool) {
+        unsafe {
+            if enable {
+                let _ = SetTimer(self.hwnd, WEATHER_TIMER_ID, 1_800_000, None);
+            } else {
+                let _ = KillTimer(self.hwnd, WEATHER_TIMER_ID);
+            }
+        }
     }
 
     pub fn set_click_through(&self, transparent: bool) {
@@ -664,6 +676,9 @@ unsafe extern "system" fn wnd_proc(
                         let _ = KillTimer(hwnd, SHELF_FLASH_TIMER_ID);
                     }
                     emit_event(hwnd, PlatformEvent::ShelfFlashExpired);
+                }
+                WEATHER_TIMER_ID => {
+                    emit_event(hwnd, PlatformEvent::WeatherTick);
                 }
                 _ => {}
             }

@@ -19,4 +19,5 @@ pub mod system_osd;
 pub mod time;
 pub mod tray;
 pub mod volume_osd;
+pub mod weather;
 pub mod window;
