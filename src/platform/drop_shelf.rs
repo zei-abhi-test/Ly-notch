@@ -14,6 +14,7 @@ use windows::Win32::System::Ole::{
     DROPEFFECT_MOVE, DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_DataObject, DragQueryFileW, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists,
@@ -187,6 +188,10 @@ impl Drop for DropShelfTarget {
             let _ = RevokeDragDrop(self.hwnd);
         }
     }
+}
+
+pub fn is_primary_mouse_button_down() -> bool {
+    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 }
 }
 
 pub fn start_drag_out(paths: &[PathBuf]) -> bool {
