@@ -8,14 +8,15 @@ use crate::core::activities::{
 use crate::core::calendar::{CalendarDate, CalendarView};
 use crate::core::config::{parse_hex_color, LinkShortcutConfig, NotchConfig};
 use crate::core::events::{
-    AudioOutputDevice, CardKind, MediaControlAction, MediaTrack, PlatformCommand, PlatformEvent,
-    PlaybackState, UiAction, WeatherData,
+    AudioOutputDevice, AudioSessionInfo, CardKind, MediaControlAction, MediaTrack,
+    PlatformCommand, PlatformEvent, PlaybackState, UiAction, WeatherData,
 };
 pub use crate::core::popups::{PopupQueue, TransientAlert};
 use crate::core::shelf::{FileShelf, ShelfItemKind};
 use crate::core::sysmon::{SysMonSample, SysMonSnapshot, SysMonState};
 pub use crate::core::theme::{RgbaColor, ThemeConfig};
 use crate::core::timer::{FocusTimer, TimerMode, TimerStatus};
+use crate::core::todo::{TodoItem, TodoList};
 
 pub const VISUALIZER_BARS: usize = 18;
 pub const IDLE_PILL_WIDTH: f32 = 168.0;
@@ -238,14 +239,22 @@ pub struct UiSnapshot {
     pub media_duration_text: String,
     pub bars: [f32; VISUALIZER_BARS],
     pub active_alert: Option<TransientAlert>,
+    pub alert_pending_count: usize,
+    pub alert_progress: Option<f32>,
     pub battery: BatteryState,
     pub privacy: PrivacyState,
     pub volume_level: f32,
     pub volume_muted: bool,
     pub audio_devices: Vec<AudioOutputDevice>,
+    pub audio_sessions: Vec<AudioSessionInfo>,
+    pub audio_mixer_scroll: usize,
     pub activity: Option<ActivitySnapshot>,
     pub script_pill: Option<ScriptPillSnapshot>,
     pub timer: TimerSnapshot,
+    pub todos: Vec<TodoItem>,
+    pub todo_open_count: usize,
+    pub todo_scroll: usize,
+    pub now_epoch_secs: i64,
     pub shelf: ShelfSnapshot,
     pub sysmon: SysMonSnapshot,
     pub sysmon_disk_ceil: f32,
@@ -289,11 +298,15 @@ impl Default for UiSnapshot {
             media_duration_text: String::new(),
             bars: [0.0; VISUALIZER_BARS],
             active_alert: None,
+            alert_pending_count: 0,
+            alert_progress: None,
             battery: BatteryState::default(),
             privacy: PrivacyState::default(),
             volume_level: 1.0,
             volume_muted: false,
             audio_devices: Vec::new(),
+            audio_sessions: Vec::new(),
+            audio_mixer_scroll: 0,
             activity: None,
             script_pill: None,
             timer: TimerSnapshot {
@@ -303,6 +316,10 @@ impl Default for UiSnapshot {
                 progress: 0.0,
                 formatted: default_timer.formatted(),
             },
+            todos: Vec::new(),
+            todo_open_count: 0,
+            todo_scroll: 0,
+            now_epoch_secs: 0,
             shelf: ShelfSnapshot::default(),
             sysmon: SysMonSnapshot::default(),
             sysmon_disk_ceil: 5.0,
@@ -343,9 +360,14 @@ pub struct NotchCore {
     pub volume_level: f32,
     pub volume_muted: bool,
     pub audio_devices: Vec<AudioOutputDevice>,
+    pub audio_sessions: Vec<AudioSessionInfo>,
+    pub audio_mixer_scroll: usize,
     pub activities: ActivityQueue,
     pub scripts: BTreeMap<String, ScriptOutputPayload>,
     pub timer: FocusTimer,
+    pub todos: TodoList,
+    pub todo_scroll: usize,
+    pub now_epoch_secs: i64,
     pub shelf: FileShelf,
     pub sysmon: SysMonState,
     pub active_card: Option<CardKind>,
@@ -380,9 +402,14 @@ impl Default for NotchCore {
             volume_level: 1.0,
             volume_muted: false,
             audio_devices: Vec::new(),
+            audio_sessions: Vec::new(),
+            audio_mixer_scroll: 0,
             activities: ActivityQueue::default(),
             scripts: BTreeMap::new(),
             timer: FocusTimer::default(),
+            todos: TodoList::default(),
+            todo_scroll: 0,
+            now_epoch_secs: 0,
             shelf: FileShelf::default(),
             sysmon: SysMonState::default(),
             active_card: None,
@@ -598,7 +625,9 @@ impl NotchCore {
         if let Some(ref alert) = self.popups.active {
             let (w, h, r) = match alert {
                 TransientAlert::SystemOsd(_) => (240.0, 38.0, 19.0),
-                TransientAlert::Notification(_) => (320.0, 54.0, 24.0),
+                TransientAlert::Notification(_) | TransientAlert::TodoDue { .. } => {
+                    (336.0, 56.0, 24.0)
+                }
                 TransientAlert::DeviceBanner { .. } => (276.0, 44.0, 22.0),
                 TransientAlert::PrivacyBanner { .. } => (276.0, 42.0, 21.0),
             };
@@ -781,6 +810,13 @@ impl NotchCore {
         }
     }
 
+    pub fn is_interactive_alert_active(&self) -> bool {
+        self.popups
+            .active
+            .as_ref()
+            .is_some_and(TransientAlert::is_interactive_banner)
+    }
+
     pub fn push_alert(&mut self, alert: TransientAlert) -> Option<u32> {
         self.popups.push(alert)
     }
@@ -794,11 +830,52 @@ impl NotchCore {
         self.popups.remove_notification(id)
     }
 
+    pub fn apply_todo_added(
+        &mut self,
+        title: String,
+        due_epoch_secs: Option<i64>,
+        due_label: String,
+    ) -> bool {
+        self.todos.add(title, due_epoch_secs, due_label).is_some()
+    }
+
+    pub fn check_due_todos(&mut self, now_epoch_secs: i64) -> Option<u32> {
+        self.now_epoch_secs = now_epoch_secs;
+        let fired = self.todos.check_due(now_epoch_secs);
+        if fired.is_empty() {
+            return None;
+        }
+        let mut dur = None;
+        for item in fired {
+            if let Some(d) = self.push_alert(TransientAlert::TodoDue {
+                id: item.id,
+                title: item.title,
+                due_label: item.due_label,
+            }) {
+                dur = Some(d);
+            }
+        }
+        dur
+    }
+
+    pub fn apply_audio_sessions(&mut self, sessions: Vec<AudioSessionInfo>) -> bool {
+        if self.audio_sessions == sessions {
+            return false;
+        }
+        let max_scroll = sessions.len().saturating_sub(3);
+        self.audio_mixer_scroll = self.audio_mixer_scroll.min(max_scroll);
+        self.audio_sessions = sessions;
+        true
+    }
+
     pub fn handle_action(&mut self, action: UiAction, now: Instant) -> Vec<PlatformCommand> {
         let mut cmds = Vec::new();
         match action {
             UiAction::SelectCard(card) => {
                 self.active_card = Some(card);
+                if card == CardKind::Audio {
+                    cmds.push(PlatformCommand::RefreshAudioSessions);
+                }
                 cmds.push(PlatformCommand::RenderNow);
             }
             UiAction::SwapDetachedBubble => {
@@ -862,9 +939,67 @@ impl NotchCore {
                 cmds.push(PlatformCommand::SyncFocusTimer(self.timer.recommended_tick_ms()));
                 cmds.push(PlatformCommand::RenderNow);
             }
+            UiAction::TimerAdjustMinutes(delta) => {
+                if self.timer.adjust_minutes(delta) {
+                    cmds.push(PlatformCommand::RenderNow);
+                }
+            }
             UiAction::TimerDismissAlert => {
                 self.timer.dismiss_alert();
                 cmds.push(PlatformCommand::SyncFocusTimer(self.timer.recommended_tick_ms()));
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::OpenAddTodoDialog => {
+                cmds.push(PlatformCommand::OpenAddTodoDialog);
+            }
+            UiAction::TodoToggle(idx) => {
+                if self.todos.toggle_at(idx) {
+                    cmds.push(PlatformCommand::SaveTodosDisk);
+                    cmds.push(PlatformCommand::RenderNow);
+                }
+            }
+            UiAction::TodoDelete(idx) => {
+                if self.todos.remove_at(idx) {
+                    let max_scroll = self.todos.items.len().saturating_sub(4);
+                    self.todo_scroll = self.todo_scroll.min(max_scroll);
+                    cmds.push(PlatformCommand::SaveTodosDisk);
+                    cmds.push(PlatformCommand::RenderNow);
+                }
+            }
+            UiAction::TodoScrollDelta(delta) => {
+                let max_scroll = self.todos.items.len().saturating_sub(4);
+                let next = if delta < 0 {
+                    (self.todo_scroll + 1).min(max_scroll)
+                } else {
+                    self.todo_scroll.saturating_sub(1)
+                };
+                if next != self.todo_scroll {
+                    self.todo_scroll = next;
+                    cmds.push(PlatformCommand::RenderNow);
+                }
+            }
+            UiAction::TodoDoneFromAlert(id) => {
+                if self.todos.complete_by_id(id) {
+                    cmds.push(PlatformCommand::SaveTodosDisk);
+                }
+                if let Some(next) = self.popups.remove_todo(id) {
+                    cmds.push(PlatformCommand::ScheduleAlertTimer(next));
+                } else {
+                    let next = self.advance_alert();
+                    cmds.push(PlatformCommand::ScheduleAlertTimer(next));
+                }
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::TodoSnoozeFromAlert(id) => {
+                if self.todos.snooze_by_id(id, 600, self.now_epoch_secs) {
+                    cmds.push(PlatformCommand::SaveTodosDisk);
+                }
+                if let Some(next) = self.popups.remove_todo(id) {
+                    cmds.push(PlatformCommand::ScheduleAlertTimer(next));
+                } else {
+                    let next = self.advance_alert();
+                    cmds.push(PlatformCommand::ScheduleAlertTimer(next));
+                }
                 cmds.push(PlatformCommand::RenderNow);
             }
             UiAction::ShelfClear => {
@@ -966,6 +1101,66 @@ impl NotchCore {
                 if let Some(dev) = self.audio_devices.get(idx) {
                     cmds.push(PlatformCommand::SetDefaultAudioDevice(dev.id.clone()));
                 }
+            }
+            UiAction::AppVolumeSet { pid, level } => {
+                let clamped = level.clamp(0.0, 1.0);
+                if let Some(s) = self.audio_sessions.iter_mut().find(|s| s.pid == pid) {
+                    s.volume = clamped;
+                    if clamped > 0.01 {
+                        s.muted = false;
+                    }
+                }
+                cmds.push(PlatformCommand::SetAppVolume {
+                    pid,
+                    level: clamped,
+                });
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::AppMuteToggle(pid) => {
+                if let Some(s) = self.audio_sessions.iter_mut().find(|s| s.pid == pid) {
+                    s.muted = !s.muted;
+                }
+                cmds.push(PlatformCommand::ToggleAppMute(pid));
+                cmds.push(PlatformCommand::RenderNow);
+            }
+            UiAction::AppCycleRoute(pid) => {
+                if !self.audio_devices.is_empty() {
+                    if let Some(s) = self.audio_sessions.iter_mut().find(|s| s.pid == pid) {
+                        let next_route = match &s.routed_device_id {
+                            None => Some(self.audio_devices[0].id.clone()),
+                            Some(cur_id) => {
+                                let cur_idx = self.audio_devices.iter().position(|d| &d.id == cur_id);
+                                match cur_idx {
+                                    Some(i) if i + 1 < self.audio_devices.len() => {
+                                        Some(self.audio_devices[i + 1].id.clone())
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        };
+                        s.routed_device_id = next_route.clone();
+                        cmds.push(PlatformCommand::SetAppAudioRoute {
+                            pid,
+                            device_id: next_route,
+                        });
+                        cmds.push(PlatformCommand::RenderNow);
+                    }
+                }
+            }
+            UiAction::AudioMixerScrollDelta(delta) => {
+                let max_scroll = self.audio_sessions.len().saturating_sub(3);
+                let next = if delta < 0 {
+                    (self.audio_mixer_scroll + 1).min(max_scroll)
+                } else {
+                    self.audio_mixer_scroll.saturating_sub(1)
+                };
+                if next != self.audio_mixer_scroll {
+                    self.audio_mixer_scroll = next;
+                    cmds.push(PlatformCommand::RenderNow);
+                }
+            }
+            UiAction::OpenWindowsAudioMixer => {
+                cmds.push(PlatformCommand::OpenWindowsAudioMixer);
             }
             UiAction::MicMuteToggle => {
                 cmds.push(PlatformCommand::ToggleMicMute);
@@ -1378,6 +1573,7 @@ impl NotchCore {
                 .retain(|a| !matches!(a, TransientAlert::Notification(_)));
         }
         self.weather.city = config.dashboard.city.clone();
+        self.popups.notification_ttl_ms = config.general.notification_ttl_ms;
         self.scripts
             .retain(|id, _| config.script_modules.iter().any(|m| &m.id == id));
         self.config = config;
@@ -1598,6 +1794,7 @@ mod tests {
             app: "Mail".into(),
             title: "Hello".into(),
             body: "World".into(),
+            icon_bytes: None,
         };
         let n2 = NotificationPill {
             id: 99,
@@ -1605,6 +1802,7 @@ mod tests {
             app: "Chat".into(),
             title: "Ping".into(),
             body: "Check in".into(),
+            icon_bytes: None,
         };
         assert!(core.push_alert(TransientAlert::Notification(n1)).is_some());
         assert!(core.push_alert(TransientAlert::Notification(n2)).is_none());

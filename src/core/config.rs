@@ -130,6 +130,7 @@ pub struct GeneralConfig {
     pub auto_collapse_on_link_open: bool,
     pub toggle_hotkey: String,
     pub pinned_tab: Option<String>,
+    pub notification_ttl_ms: u32,
 }
 
 impl Default for GeneralConfig {
@@ -142,6 +143,7 @@ impl Default for GeneralConfig {
             auto_collapse_on_link_open: true,
             toggle_hotkey: "Win+J".to_string(),
             pinned_tab: None,
+            notification_ttl_ms: 5000,
         }
     }
 }

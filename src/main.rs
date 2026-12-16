@@ -21,11 +21,13 @@ use crate::core::state::{
 };
 use crate::platform::audio_devices::{set_default_audio_endpoint, AudioDeviceMonitor};
 use crate::platform::audio_loopback::AudioLoopbackMonitor;
+use crate::platform::audio_mixer::{open_windows_app_volume_mixer, AudioMixerManager};
 use crate::platform::clipboard::{
     capture_clipboard_on_update, copy_shelf_item_to_clipboard, open_shelf_file, ClipboardListener,
 };
 use crate::platform::config_watcher::{
-    default_config_path, ensure_and_load_config, save_config_to_disk, ConfigWatcher,
+    default_config_path, default_todos_path, ensure_and_load_config, load_todos_from_disk,
+    save_config_to_disk, save_todos_to_disk, ConfigWatcher,
 };
 use crate::platform::display::{
     compute_notch_window_rect, enable_per_monitor_dpi_v2, select_target_monitor,
@@ -39,19 +41,23 @@ use crate::platform::ipc::IpcServer;
 use crate::platform::launcher::launch_browser_link;
 use crate::platform::link_dialog::open_add_link_dialog;
 use crate::platform::media_smtc::SmtcMonitor;
-use crate::platform::notifications::{activate_notification_app, NotificationMonitor};
+use crate::platform::notifications::{
+    activate_notification_app, open_windows_notification_settings, NotificationAccessState,
+    NotificationMonitor,
+};
 use crate::platform::privacy::PrivacyMonitor;
 use crate::platform::scripts::ScriptRunner;
 use crate::platform::sysmon::SysMonCollector;
 use crate::platform::system_osd::SystemOsdMonitor;
-use crate::platform::time::local_calendar_date;
+use crate::platform::time::{local_calendar_date, local_epoch_secs};
+use crate::platform::todo_dialog::open_add_todo_dialog;
 use crate::platform::volume_osd::VolumeOsdMonitor;
 use crate::platform::weather::spawn_weather_fetch;
 use crate::platform::window::{run_event_loop, NotchAppHandler, NotchWindow};
 use crate::ui::geometry::{
     bubble_rect_from_snapshot, hit_test_island, pill_rect_from_snapshot, IslandHit, PillRect,
 };
-use crate::ui::hit_test::{ControlId, CursorKind, HitRegistry};
+use crate::ui::hit_test::{ControlId, CursorKind, HitRegistry, ScrollTarget};
 use crate::ui::renderer::Renderer;
 use crate::ui::spring::{NotchSprings, SpringParams};
 use crate::ui::widgets::media::AudioVisualizer;
@@ -81,6 +87,7 @@ struct ModuleHandles {
     loopback: Option<AudioLoopbackMonitor>,
     volume_osd: Option<VolumeOsdMonitor>,
     audio_devices: Option<AudioDeviceMonitor>,
+    audio_mixer: Option<AudioMixerManager>,
     system_osd: Option<SystemOsdMonitor>,
     privacy: Option<PrivacyMonitor>,
     ipc: Option<IpcServer>,
@@ -88,6 +95,7 @@ struct ModuleHandles {
     drop_shelf: Option<DropShelfTarget>,
     clipboard: Option<ClipboardListener>,
     notifications: Option<NotificationMonitor>,
+    notif_access: NotificationAccessState,
 }
 
 impl ModuleHandles {
@@ -98,6 +106,11 @@ impl ModuleHandles {
         let scripts = (!cfg.script_modules.is_empty())
             .then(|| ScriptRunner::start(&cfg.script_modules, hwnd, tx))
             .filter(|r| !r.is_empty());
+        let (notifications, notif_access) = if cfg.modules.notifications {
+            NotificationMonitor::start(hwnd, tx.clone())
+        } else {
+            (None, NotificationAccessState::NotEnabled)
+        };
 
         Self {
             smtc: cfg.modules.media.then(|| SmtcMonitor::start(hwnd, tx.clone())),
@@ -111,6 +124,11 @@ impl ModuleHandles {
                 .modules
                 .system_osd
                 .then(|| AudioDeviceMonitor::start(hwnd, tx.clone()).ok())
+                .flatten(),
+            audio_mixer: cfg
+                .modules
+                .system_osd
+                .then(|| AudioMixerManager::start(hwnd, tx.clone()).ok())
                 .flatten(),
             system_osd: cfg
                 .modules
@@ -138,11 +156,8 @@ impl ModuleHandles {
                 .file_shelf
                 .then(|| ClipboardListener::start(hwnd).ok())
                 .flatten(),
-            notifications: cfg
-                .modules
-                .notifications
-                .then(|| NotificationMonitor::start(hwnd, tx.clone()))
-                .flatten(),
+            notifications,
+            notif_access,
         }
     }
 
@@ -177,10 +192,14 @@ struct AppState<'a> {
     fullscreen_watcher: &'a FullscreenWatcher,
     modules: ModuleHandles,
     config_path: PathBuf,
+    todos_path: PathBuf,
     start_instant: Instant,
     sysmon_sampling: bool,
     hwnd_hidden: bool,
     seek_bar_hover_t: f32,
+    alert_total_ms: u32,
+    alert_remaining_ms: u32,
+    alert_started_at: Option<Instant>,
     bg_tx: Sender<PlatformEvent>,
     bg_rx: Receiver<PlatformEvent>,
 }
@@ -195,12 +214,54 @@ impl<'a> AppState<'a> {
         (x * 96.0 / dpi, y * 96.0 / dpi)
     }
 
-    fn sync_alert_timer_if_visible(&self, dur: Option<u32>) {
-        if self.core.is_visible() {
-            self.window.sync_alert_timer(dur);
-        } else {
+    fn sync_alert_timer_if_visible(&mut self, dur: Option<u32>) {
+        match dur {
+            Some(ms) if self.core.is_visible() => {
+                self.alert_total_ms = ms;
+                self.alert_remaining_ms = ms;
+                self.alert_started_at = Some(Instant::now());
+                self.window.sync_alert_timer(Some(ms));
+            }
+            _ => {
+                self.alert_total_ms = 0;
+                self.alert_remaining_ms = 0;
+                self.alert_started_at = None;
+                self.window.sync_alert_timer(None);
+            }
+        }
+    }
+
+    fn pause_alert_countdown(&mut self) {
+        if let Some(started) = self.alert_started_at.take() {
+            let elapsed = started.elapsed().as_millis() as u32;
+            self.alert_remaining_ms = self.alert_remaining_ms.saturating_sub(elapsed).max(300);
             self.window.sync_alert_timer(None);
         }
+    }
+
+    fn resume_alert_countdown(&mut self) {
+        if self.core.is_visible()
+            && self.core.is_interactive_alert_active()
+            && self.alert_started_at.is_none()
+            && self.alert_remaining_ms > 0
+        {
+            self.alert_started_at = Some(Instant::now());
+            self.window
+                .sync_alert_timer(Some(self.alert_remaining_ms.max(250)));
+        }
+    }
+
+    fn alert_progress_ratio(&self) -> Option<f32> {
+        if !self.core.is_interactive_alert_active() || self.alert_total_ms == 0 {
+            return None;
+        }
+        let rem = match self.alert_started_at {
+            Some(started) => self
+                .alert_remaining_ms
+                .saturating_sub(started.elapsed().as_millis() as u32),
+            None => self.alert_remaining_ms,
+        };
+        Some((rem as f32 / self.alert_total_ms as f32).clamp(0.0, 1.0))
     }
 
     fn sync_media_runtime(&mut self) {
@@ -238,11 +299,15 @@ impl<'a> AppState<'a> {
     }
 
     fn sync_sysmon(&mut self) {
-        let should_run = self.core.config.modules.system_monitor && self.core.is_visible();
+        let should_run = self.core.is_visible()
+            && (self.core.config.modules.system_monitor
+                || self.core.todos.has_pending_due_checks());
         if should_run && !self.sysmon_sampling {
             self.sysmon_sampling = true;
-            let sample = self.sysmon.sample();
-            self.core.apply_sysmon_sample(sample, Instant::now());
+            if self.core.config.modules.system_monitor {
+                let sample = self.sysmon.sample();
+                self.core.apply_sysmon_sample(sample, Instant::now());
+            }
             self.window.sync_sysmon_timer(true);
         } else if !should_run && self.sysmon_sampling {
             self.sysmon_sampling = false;
@@ -251,23 +316,25 @@ impl<'a> AppState<'a> {
     }
 
     fn sync_window_rgn(&self, snapshot: &UiSnapshot, allow_drop_halo: bool) {
-        if allow_drop_halo || self.core.hovered || self.core.shelf.drag_hovering {
-            // Keep expanded/drag bounds clipped only when settled idle/compact so drag-in never gets clipped.
-            if allow_drop_halo || self.core.shelf.drag_hovering {
-                self.window.sync_hit_region(None);
-                return;
-            }
+        if self.springs.any_active()
+            || allow_drop_halo
+            || self.core.hovered
+            || self.core.shelf.drag_hovering
+        {
+            // Never shrink SetWindowRgn mid-animation or while expanded; click-through handles transparency dynamically.
+            self.window.sync_hit_region(None);
+            return;
         }
         let scale = self.core.dpi_scale.max(1.0);
         let pill = pill_rect_from_snapshot(snapshot, CANVAS_WIDTH, TOP_PADDING);
         let bubble = bubble_rect_from_snapshot(snapshot, CANVAS_WIDTH, TOP_PADDING);
         let to_phys = |r: PillRect| {
             (
-                (r.x * scale).floor() as i32 - 4,
-                (r.y * scale).floor() as i32 - 4,
-                ((r.x + r.width) * scale).ceil() as i32 + 4,
-                ((r.y + r.height) * scale).ceil() as i32 + 4,
-                ((r.radius * scale).round() * 2.0 + 8.0).max(2.0) as i32,
+                (r.x * scale).floor() as i32 - 6,
+                (r.y * scale).floor() as i32 - 6,
+                ((r.x + r.width) * scale).ceil() as i32 + 6,
+                ((r.y + r.height) * scale).ceil() as i32 + 6,
+                ((r.radius * scale).round() * 2.0 + 12.0).max(2.0) as i32,
             )
         };
         self.window
@@ -279,6 +346,7 @@ impl<'a> AppState<'a> {
         self.hwnd_hidden = true;
         self.window.set_click_through(true);
         self.window.stop_all_timers();
+        self.alert_started_at = None;
         self.modules.loopback = None;
         self.visualizer.set_stopped();
         self.hits.cancel_interaction();
@@ -306,7 +374,8 @@ impl<'a> AppState<'a> {
             .sync_focus_timer(self.core.timer.recommended_tick_ms());
         self.sync_media_runtime();
         if let Some(ref alert) = self.core.popups.active {
-            self.window.sync_alert_timer(Some(alert.duration_ms()));
+            let dur = self.core.popups.duration_for(alert);
+            self.sync_alert_timer_if_visible(Some(dur));
         }
         self.window.sync_weather_timer(true);
         self.reschedule_activity_timer();
@@ -349,14 +418,22 @@ impl<'a> AppState<'a> {
             media_duration_text,
             bars: self.visualizer.bars,
             active_alert: self.core.popups.active.clone(),
+            alert_pending_count: self.core.popups.pending_count(),
+            alert_progress: self.alert_progress_ratio(),
             battery: self.core.battery,
             privacy: self.core.privacy.clone(),
             volume_level: self.core.volume_level,
             volume_muted: self.core.volume_muted,
             audio_devices: self.core.audio_devices.clone(),
+            audio_sessions: self.core.audio_sessions.clone(),
+            audio_mixer_scroll: self.core.audio_mixer_scroll,
             activity: self.core.active_activity_snapshot(),
             script_pill: self.core.active_script_pill(),
             timer: self.core.timer_snapshot(),
+            todos: self.core.todos.items.clone(),
+            todo_open_count: self.core.todos.open_count(),
+            todo_scroll: self.core.todo_scroll,
+            now_epoch_secs: self.core.now_epoch_secs,
             shelf: self.core.shelf_snapshot(),
             sysmon: self.core.sysmon.snapshot(Instant::now()),
             sysmon_disk_ceil: self.sysmon_anim.disk_display_max,
@@ -404,7 +481,7 @@ impl<'a> AppState<'a> {
                     self.springs.set_targets(self.core.target());
                 }
                 PlatformCommand::ScheduleAlertTimer(duration) => {
-                    self.window.sync_alert_timer(duration);
+                    self.sync_alert_timer_if_visible(duration);
                     self.springs.set_targets(self.core.target());
                 }
                 PlatformCommand::PlayTimerChime => {
@@ -455,6 +532,36 @@ impl<'a> AppState<'a> {
                 }
                 PlatformCommand::SaveConfigLinks => {
                     save_config_to_disk(&self.config_path, &self.core.config);
+                }
+                PlatformCommand::OpenAddTodoDialog => {
+                    open_add_todo_dialog(self.window.hwnd, self.bg_tx.clone());
+                }
+                PlatformCommand::SaveTodosDisk => {
+                    save_todos_to_disk(&self.todos_path, &self.core.todos);
+                    self.sync_sysmon();
+                }
+                PlatformCommand::SetAppVolume { pid, level } => {
+                    if let Some(ref mixer) = self.modules.audio_mixer {
+                        mixer.set_app_volume(pid, level);
+                    }
+                }
+                PlatformCommand::ToggleAppMute(pid) => {
+                    if let Some(ref mixer) = self.modules.audio_mixer {
+                        mixer.toggle_app_mute(pid);
+                    }
+                }
+                PlatformCommand::SetAppAudioRoute { pid, device_id } => {
+                    if let Some(ref mixer) = self.modules.audio_mixer {
+                        mixer.set_app_route(pid, device_id);
+                    }
+                }
+                PlatformCommand::RefreshAudioSessions => {
+                    if let Some(ref mixer) = self.modules.audio_mixer {
+                        mixer.request_refresh();
+                    }
+                }
+                PlatformCommand::OpenWindowsAudioMixer => {
+                    open_windows_app_volume_mixer();
                 }
                 PlatformCommand::RefreshWeather => {
                     self.spawn_weather_refresh();
@@ -559,9 +666,10 @@ impl<'a> AppState<'a> {
                 ModuleKind::SystemOsd => {
                     self.modules.volume_osd = None;
                     self.modules.audio_devices = None;
+                    self.modules.audio_mixer = None;
                     self.modules.system_osd = None;
                     let _ = set_keyboard_raw_input(self.window.hwnd, false);
-                    self.window.sync_alert_timer(None);
+                    self.sync_alert_timer_if_visible(None);
                 }
                 ModuleKind::PrivacyDots => {
                     self.modules.privacy = None;
@@ -579,6 +687,7 @@ impl<'a> AppState<'a> {
                 }
                 ModuleKind::Notifications => {
                     self.modules.notifications = None;
+                    self.modules.notif_access = NotificationAccessState::NotEnabled;
                 }
                 ModuleKind::SystemMonitor => {
                     self.sysmon.reset();
@@ -599,6 +708,8 @@ impl<'a> AppState<'a> {
                         VolumeOsdMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
                     self.modules.audio_devices =
                         AudioDeviceMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
+                    self.modules.audio_mixer =
+                        AudioMixerManager::start(self.window.hwnd, self.bg_tx.clone()).ok();
                     self.modules.system_osd =
                         SystemOsdMonitor::start(self.window.hwnd, self.bg_tx.clone()).ok();
                 }
@@ -615,8 +726,10 @@ impl<'a> AppState<'a> {
                     self.modules.clipboard = ClipboardListener::start(self.window.hwnd).ok();
                 }
                 ModuleKind::Notifications => {
-                    self.modules.notifications =
+                    let (mon, state) =
                         NotificationMonitor::start(self.window.hwnd, self.bg_tx.clone());
+                    self.modules.notifications = mon;
+                    self.modules.notif_access = state;
                 }
                 ModuleKind::Visualizer
                 | ModuleKind::Timer
@@ -698,8 +811,16 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 if !inside {
                     self.hits.cancel_interaction();
                 }
-                // Hovering the main pill expands; hovering only the detached bubble keeps it clickable without blocking swap clicks.
-                let expand = hit == IslandHit::MainPill;
+                // Hovering an interactive notification/due popup pauses its countdown rather than expanding away.
+                let over_interactive_popup =
+                    hit == IslandHit::MainPill && self.core.is_interactive_alert_active();
+                if over_interactive_popup {
+                    self.pause_alert_countdown();
+                } else if !inside {
+                    self.resume_alert_countdown();
+                }
+
+                let expand = hit == IslandHit::MainPill && !over_interactive_popup;
                 let effects = self.core.apply_hover(expand);
                 self.apply_state_effects(effects);
             }
@@ -753,7 +874,26 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 let pill = pill_rect_from_snapshot(&snapshot, CANVAS_WIDTH, TOP_PADDING);
                 let bubble = bubble_rect_from_snapshot(&snapshot, CANVAS_WIDTH, TOP_PADDING);
                 if hit_test_island(lx, ly, pill, bubble) != IslandHit::Outside {
-                    self.dispatch_action(UiAction::VolumeScrollDelta(delta));
+                    match self.hits.hit_test_scroll(lx, ly) {
+                        Some(ScrollTarget::TimerMinutes) => {
+                            let step = if delta > 0 { 1 } else { -1 };
+                            self.dispatch_action(UiAction::TimerAdjustMinutes(step));
+                        }
+                        Some(ScrollTarget::TodoList) => {
+                            self.dispatch_action(UiAction::TodoScrollDelta(delta));
+                        }
+                        Some(ScrollTarget::AppVolumeRow { pid, cur_pct }) => {
+                            let step = if delta > 0 { 0.05 } else { -0.05 };
+                            let next = (cur_pct as f32 / 100.0 + step).clamp(0.0, 1.0);
+                            self.dispatch_action(UiAction::AppVolumeSet { pid, level: next });
+                        }
+                        Some(ScrollTarget::AppMixerList) => {
+                            self.dispatch_action(UiAction::AudioMixerScrollDelta(delta));
+                        }
+                        None => {
+                            self.dispatch_action(UiAction::VolumeScrollDelta(delta));
+                        }
+                    }
                 }
             }
             PlatformEvent::DragOutRequested { x, y } => {
@@ -866,14 +1006,14 @@ impl<'a> NotchAppHandler for AppState<'a> {
                     .core
                     .apply_audio_output_changed(device_name, is_bluetooth)
                 {
-                    self.window.sync_alert_timer(Some(dur));
+                    self.sync_alert_timer_if_visible(Some(dur));
                 }
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
             }
             PlatformEvent::MicMuteChanged { muted } => {
                 if let Some(dur) = self.core.apply_mic_mute(muted) {
-                    self.window.sync_alert_timer(Some(dur));
+                    self.sync_alert_timer_if_visible(Some(dur));
                 }
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
@@ -897,7 +1037,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
                     return;
                 }
                 if let Some(dur) = self.core.apply_volume(level, muted) {
-                    self.window.sync_alert_timer(Some(dur));
+                    self.sync_alert_timer_if_visible(Some(dur));
                 }
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
@@ -907,12 +1047,17 @@ impl<'a> NotchAppHandler for AppState<'a> {
                     self.render_if_visible();
                 }
             }
+            PlatformEvent::AudioSessionsUpdated(sessions) => {
+                if self.core.apply_audio_sessions(sessions) {
+                    self.render_if_visible();
+                }
+            }
             PlatformEvent::BrightnessChanged(percent) => {
                 if !self.core.config.modules.system_osd {
                     return;
                 }
                 if let Some(dur) = self.core.apply_brightness(percent) {
-                    self.window.sync_alert_timer(Some(dur));
+                    self.sync_alert_timer_if_visible(Some(dur));
                 }
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
@@ -922,7 +1067,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
                     return;
                 }
                 if let Some(dur) = self.core.apply_caps_lock(enabled) {
-                    self.window.sync_alert_timer(Some(dur));
+                    self.sync_alert_timer_if_visible(Some(dur));
                 }
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
@@ -932,14 +1077,14 @@ impl<'a> NotchAppHandler for AppState<'a> {
                     return;
                 }
                 if let Some(dur) = self.core.apply_power_status(percent, charging) {
-                    self.window.sync_alert_timer(Some(dur));
+                    self.sync_alert_timer_if_visible(Some(dur));
                 }
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
             }
             PlatformEvent::AlertExpired => {
                 let next = self.core.advance_alert();
-                self.window.sync_alert_timer(next);
+                self.sync_alert_timer_if_visible(next);
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
             }
@@ -994,7 +1139,19 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 self.execute_commands(cmds);
             }
             PlatformEvent::SysMonTick => {
-                if self.core.config.modules.system_monitor && self.core.is_visible() {
+                if !self.core.is_visible() {
+                    self.sync_sysmon();
+                    return;
+                }
+                let now_epoch = local_epoch_secs();
+                if let Some(due_dur) = self.core.check_due_todos(now_epoch) {
+                    save_todos_to_disk(&self.todos_path, &self.core.todos);
+                    self.sync_alert_timer_if_visible(Some(due_dur));
+                    self.window.play_chime();
+                    self.springs.set_targets(self.core.target());
+                    self.render_if_visible();
+                }
+                if self.core.config.modules.system_monitor {
                     let sample = self.sysmon.sample();
                     self.core.apply_sysmon_sample(sample, Instant::now());
                     // Zero-render rule: only redraw when Stats is actively visible on screen.
@@ -1011,11 +1168,25 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
             }
+            PlatformEvent::TodoAdded {
+                title,
+                due_epoch_secs,
+                due_label,
+            } => {
+                if self.core.apply_todo_added(title, due_epoch_secs, due_label) {
+                    save_todos_to_disk(&self.todos_path, &self.core.todos);
+                    self.sync_sysmon();
+                    self.render_if_visible();
+                }
+            }
             PlatformEvent::TrayToggleTimerRequested => {
                 if !self.core.config.modules.timer {
                     return;
                 }
                 self.dispatch_action(UiAction::TimerToggle);
+            }
+            PlatformEvent::TrayEnableNotificationsRequested => {
+                open_windows_notification_settings();
             }
             PlatformEvent::ShelfDragState(hovering) => {
                 if !self.core.config.modules.file_shelf {
@@ -1045,14 +1216,14 @@ impl<'a> NotchAppHandler for AppState<'a> {
                     return;
                 }
                 if let Some(dur) = self.core.push_alert(TransientAlert::Notification(notif)) {
-                    self.window.sync_alert_timer(Some(dur));
+                    self.sync_alert_timer_if_visible(Some(dur));
                 }
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
             }
             PlatformEvent::NotificationRemoved(id) => {
                 if let Some(next_timer) = self.core.remove_notification(id) {
-                    self.window.sync_alert_timer(next_timer);
+                    self.sync_alert_timer_if_visible(next_timer);
                     self.springs.set_targets(self.core.target());
                     self.render_if_visible();
                 }
@@ -1147,6 +1318,9 @@ impl<'a> NotchAppHandler for AppState<'a> {
         } else {
             0.0
         };
+        let alert_bar_active = self.core.is_interactive_alert_active()
+            && self.alert_started_at.is_some()
+            && self.alert_total_ms > 0;
         let seek_hover_anim = (seek_hover_target - self.seek_bar_hover_t).abs() > 0.01;
         if dt <= 0.0 {
             return self.springs.any_active()
@@ -1154,6 +1328,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 || self.core.is_sysmon_active()
                 || media_extrapolating
                 || seek_hover_anim
+                || alert_bar_active
                 || self.renderer.has_active_transitions();
         }
 
@@ -1187,6 +1362,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
             || self.core.is_sysmon_active()
             || media_extrapolating
             || seek_still_active
+            || alert_bar_active
             || self.renderer.has_active_transitions()
     }
 
@@ -1215,6 +1391,14 @@ impl<'a> NotchAppHandler for AppState<'a> {
     fn is_user_hidden(&self) -> bool {
         self.core.hidden_user
     }
+
+    fn notification_tray_hint(&self) -> Option<&'static str> {
+        if self.core.config.modules.notifications {
+            self.modules.notif_access.tray_hint()
+        } else {
+            None
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -1222,12 +1406,16 @@ fn main() -> Result<()> {
     let _ole = OleGuard::init()?;
 
     let config_path = default_config_path();
+    let todos_path = default_todos_path();
     let config: NotchConfig = ensure_and_load_config(&config_path).unwrap_or_default();
 
     let mut core = NotchCore::default();
     core.theme = config.theme.to_theme_config();
     core.weather.city = config.dashboard.city.clone();
+    core.popups.notification_ttl_ms = config.general.notification_ttl_ms;
     core.config = config;
+    core.todos = load_todos_from_disk(&todos_path);
+    core.now_epoch_secs = local_epoch_secs();
     core.apply_local_date(local_calendar_date());
 
     let spring_params = SpringParams {
@@ -1285,6 +1473,10 @@ fn main() -> Result<()> {
         battery: core.battery,
         privacy: core.privacy.clone(),
         timer: core.timer_snapshot(),
+        todos: core.todos.items.clone(),
+        todo_open_count: core.todos.open_count(),
+        todo_scroll: core.todo_scroll,
+        now_epoch_secs: core.now_epoch_secs,
         shelf: core.shelf_snapshot(),
         calendar_today: core.calendar_today,
         calendar_view: core.calendar_view,
@@ -1307,10 +1499,14 @@ fn main() -> Result<()> {
         fullscreen_watcher: &fullscreen_watcher,
         modules,
         config_path,
+        todos_path,
         start_instant: Instant::now(),
         sysmon_sampling: false,
         hwnd_hidden: false,
         seek_bar_hover_t: 0.0,
+        alert_total_ms: 0,
+        alert_remaining_ms: 0,
+        alert_started_at: None,
         bg_tx,
         bg_rx,
     };
