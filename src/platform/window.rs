@@ -11,13 +11,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, KillTimer, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
     PostQuitMessage, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HTCLIENT, IDC_ARROW,
-    IDC_HAND, MA_NOACTIVATE, MB_ICONINFORMATION, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_SHOWNOACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    ShowWindow, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE, HCURSOR, HTCLIENT, HTTRANSPARENT,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MB_ICONINFORMATION, MSG,
+    MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{w, Result};
@@ -39,6 +39,7 @@ pub struct NotchWindow {
     _tray: TrayIcon,
     active_focus_interval: Cell<Option<u32>>,
     active_media_timer: Cell<bool>,
+    releasing_capture: Cell<bool>,
     arrow_cursor: HCURSOR,
     hand_cursor: HCURSOR,
 }
@@ -95,6 +96,7 @@ impl NotchWindow {
             _tray: tray,
             active_focus_interval: Cell::new(None),
             active_media_timer: Cell::new(false),
+            releasing_capture: Cell::new(false),
             arrow_cursor,
             hand_cursor,
         })
@@ -117,20 +119,37 @@ impl NotchWindow {
             SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, next_style as isize);
             let _ = SetWindowPos(
                 self.hwnd,
-                None,
+                HWND_TOPMOST,
                 0,
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    pub fn assert_topmost(&self) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
         }
     }
 
     pub fn set_visible(&self, visible: bool) {
-        unsafe {
-            let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
-            let _ = ShowWindow(self.hwnd, cmd);
+        if visible {
+            self.assert_topmost();
+        } else {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
         }
     }
 
@@ -138,12 +157,12 @@ impl NotchWindow {
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
-                None,
+                HWND_TOPMOST,
                 x,
                 y,
                 width,
                 height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOACTIVATE,
             );
         }
     }
@@ -232,6 +251,7 @@ pub trait NotchAppHandler {
     fn on_wake(&mut self);
     fn on_frame(&mut self, dt: f32) -> bool;
     fn should_drag_out_on_down(&self, x: f32, y: f32) -> bool;
+    fn hit_test_island_client(&self, x: f32, y: f32) -> bool;
     fn is_pointer_cursor(&self) -> bool;
 }
 
@@ -241,6 +261,7 @@ struct LoopBridge {
     dispatch: unsafe fn(*mut c_void, PlatformEvent),
     wake: unsafe fn(*mut c_void),
     should_drag: unsafe fn(*mut c_void, f32, f32) -> bool,
+    hit_test: unsafe fn(*mut c_void, f32, f32) -> bool,
     pointer_cursor: unsafe fn(*mut c_void) -> bool,
 }
 
@@ -254,6 +275,10 @@ unsafe fn wake_trampoline<H: NotchAppHandler>(ptr: *mut c_void) {
 
 unsafe fn should_drag_trampoline<H: NotchAppHandler>(ptr: *mut c_void, x: f32, y: f32) -> bool {
     unsafe { &*(ptr as *const H) }.should_drag_out_on_down(x, y)
+}
+
+unsafe fn hit_test_trampoline<H: NotchAppHandler>(ptr: *mut c_void, x: f32, y: f32) -> bool {
+    unsafe { &*(ptr as *const H) }.hit_test_island_client(x, y)
 }
 
 unsafe fn pointer_cursor_trampoline<H: NotchAppHandler>(ptr: *mut c_void) -> bool {
@@ -271,6 +296,7 @@ pub fn run_event_loop<H: NotchAppHandler>(
         dispatch: dispatch_trampoline::<H>,
         wake: wake_trampoline::<H>,
         should_drag: should_drag_trampoline::<H>,
+        hit_test: hit_test_trampoline::<H>,
         pointer_cursor: pointer_cursor_trampoline::<H>,
     };
     unsafe {
@@ -341,6 +367,24 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_NCHITTEST => {
+            let (sx, sy) = unpack_lparam_xy(lparam);
+            let mut pt = POINT {
+                x: sx as i32,
+                y: sy as i32,
+            };
+            unsafe {
+                let _ = ScreenToClient(hwnd, &mut pt);
+            }
+            let inside = get_bridge(hwnd)
+                .map(|b| unsafe { (b.hit_test)(b.handler, pt.x as f32, pt.y as f32) })
+                .unwrap_or(false);
+            if inside {
+                LRESULT(HTCLIENT as isize)
+            } else {
+                LRESULT(HTTRANSPARENT as isize)
+            }
+        }
         WM_SETCURSOR => {
             if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
                 if let Some(bridge) = get_bridge(hwnd) {
@@ -395,15 +439,29 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            unsafe {
-                let _ = ReleaseCapture();
-            }
             let (x, y) = unpack_lparam_xy(lparam);
+            // Dispatch PointerUp BEFORE ReleaseCapture so synchronous WM_CAPTURECHANGED does not wipe pressed state.
             emit_event(hwnd, PlatformEvent::PointerUp { x, y });
+            if let Some(bridge) = get_bridge(hwnd) {
+                unsafe {
+                    (*bridge.window).releasing_capture.set(true);
+                    let _ = ReleaseCapture();
+                    (*bridge.window).releasing_capture.set(false);
+                }
+            } else {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            emit_event(hwnd, PlatformEvent::PointerCancel);
+            let intentionally_releasing = get_bridge(hwnd)
+                .map(|b| unsafe { (*b.window).releasing_capture.get() })
+                .unwrap_or(false);
+            if !intentionally_releasing {
+                emit_event(hwnd, PlatformEvent::PointerCancel);
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {

@@ -3,6 +3,7 @@ use std::mem::size_of;
 use std::sync::mpsc::Sender;
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONULL,
 };
@@ -11,9 +12,9 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, IsWindowVisible, PostMessageW,
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS,
+    GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, IsWindowVisible, IsZoomed,
+    PostMessageW, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, GWL_STYLE, OBJID_WINDOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CAPTION, WS_THICKFRAME,
 };
 
 use crate::core::events::PlatformEvent;
@@ -93,7 +94,7 @@ impl FullscreenWatcher {
     }
 
     pub fn refresh(&self) {
-        evaluate_fullscreen();
+        evaluate_fullscreen(false);
     }
 }
 
@@ -132,20 +133,31 @@ unsafe extern "system" fn win_event_proc(
         }
     }
 
-    evaluate_fullscreen();
+    evaluate_fullscreen(event == EVENT_SYSTEM_FOREGROUND);
 }
 
-fn evaluate_fullscreen() {
+fn evaluate_fullscreen(foreground_switched: bool) {
     HOOK_STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         let Some(state) = borrow.as_mut() else {
             return;
         };
 
-        let is_fs = detect_fullscreen_on_monitor(state.notch_hwnd, state.target_monitor, state.target_rect);
+        let is_fs = detect_fullscreen_on_monitor(
+            state.notch_hwnd,
+            state.target_monitor,
+            state.target_rect,
+        );
+        let mut woke = false;
         if is_fs != state.last_fullscreen {
             state.last_fullscreen = is_fs;
             let _ = state.sender.send(PlatformEvent::FullscreenChanged(is_fs));
+            woke = true;
+        } else if foreground_switched && !is_fs {
+            let _ = state.sender.send(PlatformEvent::ForegroundAppChanged);
+            woke = true;
+        }
+        if woke {
             unsafe {
                 let _ = PostMessageW(state.notch_hwnd, WM_APP_WAKE, WPARAM(0), LPARAM(0));
             }
@@ -153,7 +165,11 @@ fn evaluate_fullscreen() {
     });
 }
 
-fn detect_fullscreen_on_monitor(notch_hwnd: HWND, target_monitor: HMONITOR, target_rect: RECT) -> bool {
+fn detect_fullscreen_on_monitor(
+    notch_hwnd: HWND,
+    target_monitor: HMONITOR,
+    target_rect: RECT,
+) -> bool {
     let fg = unsafe { GetForegroundWindow() };
     if fg.is_invalid() || fg == notch_hwnd {
         return false;
@@ -180,7 +196,8 @@ fn detect_fullscreen_on_monitor(notch_hwnd: HWND, target_monitor: HMONITOR, targ
         return false;
     }
 
-    let on_target_monitor = fg_monitor == target_monitor || rects_equal(mon_info.rcMonitor, target_rect);
+    let on_target_monitor =
+        fg_monitor == target_monitor || rects_equal(mon_info.rcMonitor, target_rect);
     if !on_target_monitor {
         return false;
     }
@@ -191,15 +208,34 @@ fn detect_fullscreen_on_monitor(notch_hwnd: HWND, target_monitor: HMONITOR, targ
         }
     }
 
-    let mut fg_rect = RECT::default();
-    if unsafe { GetWindowRect(fg, &mut fg_rect) }.is_err() {
+    if unsafe { IsZoomed(fg) }.as_bool() {
         return false;
     }
 
-    fg_rect.left <= mon_info.rcMonitor.left
+    let mut fg_rect = RECT::default();
+    let dwm_ok = unsafe {
+        DwmGetWindowAttribute(
+            fg,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut fg_rect as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        )
+    }
+    .is_ok();
+    if !dwm_ok && unsafe { GetWindowRect(fg, &mut fg_rect) }.is_err() {
+        return false;
+    }
+
+    let style = unsafe { GetWindowLongW(fg, GWL_STYLE) } as u32;
+    let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+    let has_thickframe = (style & WS_THICKFRAME.0) != 0;
+
+    let covers_monitor = fg_rect.left <= mon_info.rcMonitor.left
         && fg_rect.top <= mon_info.rcMonitor.top
         && fg_rect.right >= mon_info.rcMonitor.right
-        && fg_rect.bottom >= mon_info.rcMonitor.bottom
+        && fg_rect.bottom >= mon_info.rcMonitor.bottom;
+
+    covers_monitor && (!has_caption || !has_thickframe)
 }
 
 fn is_desktop_or_shell_window(hwnd: HWND) -> bool {
@@ -211,7 +247,11 @@ fn is_desktop_or_shell_window(hwnd: HWND) -> bool {
     let class_name = String::from_utf16_lossy(&buf[..len as usize]);
     matches!(
         class_name.as_str(),
-        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "TaskListThumbnailWnd"
     )
 }
 
