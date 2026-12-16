@@ -45,6 +45,11 @@ pub enum ControlId {
     TimerModeToggle,
     TimerPreset(u32),
     TimerDismissAlert,
+    TodoAddBtn,
+    TodoCheck(usize),
+    TodoDelete(usize),
+    TodoAlertDone(u64),
+    TodoAlertSnooze(u64),
     ShelfClear,
     ShelfAutoCaptureToggle,
     ShelfChip(usize),
@@ -55,6 +60,10 @@ pub enum ControlId {
     AudioMuteToggle,
     AudioVolumeSlider,
     AudioDevice(usize),
+    AudioOpenWinMixer,
+    AppMute(u32),
+    AppVolumeSlider(u32),
+    AppRoutePill(u32),
     LinkTile(usize),
     LinkDelete(usize),
     LinkAdd,
@@ -66,6 +75,14 @@ pub enum ControlId {
     QuickShelfHeader,
     QuickShelfTile(usize),
     QuickLinkTile(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollTarget {
+    TimerMinutes,
+    TodoList,
+    AppVolumeRow { pid: u32, cur_pct: u8 },
+    AppMixerList,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +104,7 @@ pub struct HitRegion {
 #[derive(Debug)]
 pub struct HitRegistry {
     regions: Vec<HitRegion>,
+    scroll_zones: Vec<(RectF, ScrollTarget)>,
     recording: bool,
     pub hovered: Option<ControlId>,
     pub pressed: Option<ControlId>,
@@ -97,6 +115,7 @@ impl Default for HitRegistry {
     fn default() -> Self {
         Self {
             regions: Vec::new(),
+            scroll_zones: Vec::new(),
             recording: true,
             hovered: None,
             pressed: None,
@@ -108,6 +127,7 @@ impl Default for HitRegistry {
 impl HitRegistry {
     pub fn clear(&mut self) {
         self.regions.clear();
+        self.scroll_zones.clear();
         self.recording = true;
     }
 
@@ -119,6 +139,20 @@ impl HitRegistry {
         if self.recording {
             self.regions.push(region);
         }
+    }
+
+    pub fn push_scroll_zone(&mut self, rect: RectF, target: ScrollTarget) {
+        if self.recording {
+            self.scroll_zones.push((rect, target));
+        }
+    }
+
+    pub fn hit_test_scroll(&self, x: f32, y: f32) -> Option<ScrollTarget> {
+        self.scroll_zones
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(x, y))
+            .map(|(_, t)| *t)
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> Option<&HitRegion> {
@@ -147,6 +181,10 @@ impl HitRegistry {
                 ControlId::AudioVolumeSlider => {
                     Some(UiAction::VolumeSetLevel(region.rect.normalized_x(x)))
                 }
+                ControlId::AppVolumeSlider(pid) => Some(UiAction::AppVolumeSet {
+                    pid,
+                    level: region.rect.normalized_x(x),
+                }),
                 _ => None,
             })
         });
@@ -183,6 +221,15 @@ impl HitRegistry {
                     ControlId::AudioVolumeSlider => {
                         return (
                             Some(UiAction::VolumeSetLevel(region.rect.normalized_x(x))),
+                            dirty,
+                        );
+                    }
+                    ControlId::AppVolumeSlider(pid) => {
+                        return (
+                            Some(UiAction::AppVolumeSet {
+                                pid,
+                                level: region.rect.normalized_x(x),
+                            }),
                             dirty,
                         );
                     }

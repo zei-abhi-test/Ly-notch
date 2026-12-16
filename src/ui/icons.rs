@@ -20,10 +20,13 @@ pub enum VectorIcon {
     Network,
     Battery,
     Headphones,
+    HeadsetMic,
     Speaker,
+    SpeakerMuted,
     Globe,
     Document,
     MusicNote,
+    Bell,
 }
 
 impl From<CardKind> for VectorIcon {
@@ -476,6 +479,100 @@ pub unsafe fn draw_vector_icon(
                     },
                     brush,
                     stroke * 1.35,
+                    None,
+                );
+            }
+            VectorIcon::HeadsetMic => {
+                let arc_r = (half - 1.5).max(3.0);
+                let top_band = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - arc_r,
+                        top: cy - arc_r,
+                        right: cx + arc_r,
+                        bottom: cy + arc_r * 0.45,
+                    },
+                    radiusX: arc_r * 0.7,
+                    radiusY: arc_r * 0.7,
+                };
+                ctx.DrawRoundedRectangle(&top_band, brush, stroke, None);
+                ctx.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx + arc_r * 0.8,
+                        y: cy + arc_r * 0.35,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + 1.0,
+                        y: cy + arc_r * 0.85,
+                    },
+                    brush,
+                    stroke,
+                    None,
+                );
+            }
+            VectorIcon::SpeakerMuted => {
+                ctx.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx - half + 1.5,
+                        y: cy - half + 1.5,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + half - 1.5,
+                        y: cy + half - 1.5,
+                    },
+                    brush,
+                    stroke,
+                    None,
+                );
+                ctx.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx - half + 1.5,
+                        y: cy + half - 1.5,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + half - 1.5,
+                        y: cy - half + 1.5,
+                    },
+                    brush,
+                    stroke,
+                    None,
+                );
+            }
+            VectorIcon::Bell => {
+                let dome = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: cx - half * 0.62,
+                        top: cy - half * 0.78,
+                        right: cx + half * 0.62,
+                        bottom: cy + half * 0.48,
+                    },
+                    radiusX: half * 0.55,
+                    radiusY: half * 0.55,
+                };
+                ctx.DrawRoundedRectangle(&dome, brush, stroke, None);
+                ctx.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx - half * 0.82,
+                        y: cy + half * 0.52,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + half * 0.82,
+                        y: cy + half * 0.52,
+                    },
+                    brush,
+                    stroke,
+                    None,
+                );
+                ctx.DrawLine(
+                    D2D_POINT_2F {
+                        x: cx - 1.5,
+                        y: cy + half * 0.82,
+                    },
+                    D2D_POINT_2F {
+                        x: cx + 1.5,
+                        y: cy + half * 0.82,
+                    },
+                    brush,
+                    stroke * 1.2,
                     None,
                 );
             }
