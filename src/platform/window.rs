@@ -1,11 +1,15 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::Graphics::Gdi::{ScreenToClient, HBRUSH};
+use windows::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmFlush};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRoundRectRgn, DeleteObject, ScreenToClient, SetWindowRgn, HBRUSH, HRGN,
+    RGN_OR,
+};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     DragDetect, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS,
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
@@ -17,10 +21,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, GWLP_USERDATA, GWL_EXSTYLE,
     HCURSOR, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE,
     MB_ICONINFORMATION, MSG, PM_REMOVE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SW_HIDE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CAPTURECHANGED,
-    WM_CLIPBOARDUPDATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_INPUT,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
-    WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_CAPTURECHANGED,
+    WM_CLIPBOARDUPDATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_HOTKEY,
+    WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{w, Result};
@@ -43,6 +47,9 @@ const SYSMON_TIMER_ID: usize = 5;
 const SHELF_FLASH_TIMER_ID: usize = 6;
 const WEATHER_TIMER_ID: usize = 7;
 
+type PhysRoundedRect = (i32, i32, i32, i32, i32);
+type CachedRgnKey = Option<(PhysRoundedRect, Option<PhysRoundedRect>)>;
+
 pub struct NotchWindow {
     pub hwnd: HWND,
     _tray: TrayIcon,
@@ -51,7 +58,12 @@ pub struct NotchWindow {
     active_sysmon_timer: Cell<bool>,
     releasing_capture: Cell<bool>,
     hotkey_registered: Cell<bool>,
+    is_hwnd_shown: Cell<bool>,
     exclude_from_capture: Cell<bool>,
+    capture_status: RefCell<String>,
+    active_hotkey_label: RefCell<String>,
+    cached_rgn: Cell<CachedRgnKey>,
+    rgn_initialized: Cell<bool>,
     arrow_cursor: HCURSOR,
     hand_cursor: HCURSOR,
 }
@@ -77,13 +89,9 @@ impl NotchWindow {
             RegisterClassExW(&wc);
         }
 
-        let ex_style = WS_EX_TOPMOST
-            | WS_EX_TOOLWINDOW
-            | WS_EX_NOACTIVATE
-            | WS_EX_LAYERED
-            | WS_EX_TRANSPARENT;
+        // Redirected top-most glass window: WS_EX_NOREDIRECTIONBITMAP and WS_EX_LAYERED break WDA_EXCLUDEFROMCAPTURE on Win10 19041-19045.
+        let ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
-        // Created without WS_VISIBLE so UpdateLayeredWindow + ShowWindow commit cleanly before SetWindowDisplayAffinity.
         let hwnd = unsafe {
             CreateWindowExW(
                 ex_style,
@@ -101,6 +109,16 @@ impl NotchWindow {
             )?
         };
 
+        let glass_margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        if let Err(err) = unsafe { DwmExtendFrameIntoClientArea(hwnd, &glass_margins) } {
+            eprintln!("ly-notch: DwmExtendFrameIntoClientArea failed: {err}");
+        }
+
         register_mouse_raw_input(hwnd)?;
         let tray = TrayIcon::add(hwnd);
 
@@ -112,7 +130,12 @@ impl NotchWindow {
             active_sysmon_timer: Cell::new(false),
             releasing_capture: Cell::new(false),
             hotkey_registered: Cell::new(false),
+            is_hwnd_shown: Cell::new(false),
             exclude_from_capture: Cell::new(false),
+            capture_status: RefCell::new(String::from("Capture Hide: Pending")),
+            active_hotkey_label: RefCell::new(String::from("Ctrl+Alt+J")),
+            cached_rgn: Cell::new(None),
+            rgn_initialized: Cell::new(false),
             arrow_cursor,
             hand_cursor,
         })
@@ -149,6 +172,9 @@ impl NotchWindow {
         };
         if ok.is_ok() {
             self.hotkey_registered.set(true);
+            let label = format_hotkey_label(primary);
+            eprintln!("ly-notch: registered toggle hotkey {label}");
+            *self.active_hotkey_label.borrow_mut() = label;
             return;
         }
 
@@ -160,13 +186,52 @@ impl NotchWindow {
             .is_ok()
         {
             self.hotkey_registered.set(true);
+            eprintln!("ly-notch: registered fallback toggle hotkey Ctrl+Alt+J");
+            *self.active_hotkey_label.borrow_mut() = String::from("Ctrl+Alt+J");
         } else {
             eprintln!("ly-notch: fallback hotkey Ctrl+Alt+J also failed to register");
+            *self.active_hotkey_label.borrow_mut() = String::from("Unbound");
         }
     }
 
     pub fn show_noactivate(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        self.is_hwnd_shown.set(true);
         self.assert_topmost();
+    }
+
+    /// Clip the OS HWND hit region strictly to the visible pill (+ optional detached bubble)
+    /// when settled so transparent side space lets clicks reach windows beneath.
+    pub fn sync_hit_region(&self, key: CachedRgnKey) {
+        if self.rgn_initialized.get() && self.cached_rgn.get() == key {
+            return;
+        }
+        self.rgn_initialized.set(true);
+        self.cached_rgn.set(key);
+
+        unsafe {
+            let Some((main, bubble)) = key else {
+                let _ = SetWindowRgn(self.hwnd, HRGN::default(), false);
+                return;
+            };
+            let main_rgn =
+                CreateRoundRectRgn(main.0, main.1, main.2, main.3, main.4, main.4);
+            if main_rgn.is_invalid() {
+                return;
+            }
+            if let Some(b) = bubble {
+                let b_rgn = CreateRoundRectRgn(b.0, b.1, b.2, b.3, b.4, b.4);
+                if !b_rgn.is_invalid() {
+                    let _ = CombineRgn(main_rgn, main_rgn, b_rgn, RGN_OR);
+                    let _ = DeleteObject(b_rgn);
+                }
+            }
+            if SetWindowRgn(self.hwnd, main_rgn, false) == 0 {
+                let _ = DeleteObject(main_rgn);
+            }
+        }
     }
 
     pub fn stop_all_timers(&self) {
@@ -225,10 +290,16 @@ impl NotchWindow {
         let supported = cached_os_caps().supports_exclude_from_capture;
         let effective = exclude && supported;
         self.exclude_from_capture.set(effective);
-        apply_capture_exclusion(self.hwnd, effective);
+        if self.is_hwnd_shown.get() {
+            let status = apply_capture_exclusion_with_status(self.hwnd, exclude, supported);
+            *self.capture_status.borrow_mut() = status;
+        }
     }
 
     pub fn assert_topmost(&self) {
+        if !self.is_hwnd_shown.get() {
+            return;
+        }
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -237,17 +308,30 @@ impl NotchWindow {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
     }
 
     pub fn set_visible(&self, visible: bool) {
         if visible {
+            if self.is_hwnd_shown.get() {
+                self.assert_topmost();
+                return;
+            }
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            self.is_hwnd_shown.set(true);
             self.assert_topmost();
-            // Reset WDA_NONE -> WDA_EXCLUDEFROMCAPTURE when restoring from SW_HIDE across Win10/11.
-            apply_capture_exclusion(self.hwnd, self.exclude_from_capture.get());
-        } else {
+            let supported = cached_os_caps().supports_exclude_from_capture;
+            let status = apply_capture_exclusion_with_status(
+                self.hwnd,
+                self.exclude_from_capture.get(),
+                supported,
+            );
+            *self.capture_status.borrow_mut() = status;
+        } else if self.is_hwnd_shown.replace(false) {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
@@ -518,6 +602,7 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => {
             let (sx, sy) = unpack_lparam_xy(lparam);
@@ -711,11 +796,27 @@ unsafe extern "system" fn wnd_proc(
                         )
                     })
                     .unwrap_or((false, false, false, None));
+                let (cap_status, hotkey_label) = get_bridge(hwnd)
+                    .map(|b| unsafe {
+                        let win = &*b.window;
+                        (
+                            win.capture_status.borrow().clone(),
+                            win.active_hotkey_label.borrow().clone(),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            String::from("Capture Hide: Unknown"),
+                            String::from("Ctrl+Alt+J"),
+                        )
+                    });
                 if let Some(event) = TrayIcon::show_context_menu(
                     hwnd,
                     hidden,
                     exclude_cap,
                     cap_supported,
+                    &cap_status,
+                    &hotkey_label,
                     notif_hint,
                 ) {
                     emit_event(hwnd, event);
@@ -774,19 +875,39 @@ fn emit_wake(hwnd: HWND) {
     }
 }
 
-pub fn apply_capture_exclusion(hwnd: HWND, exclude: bool) -> bool {
-    let supported = cached_os_caps().supports_exclude_from_capture;
-    if exclude && !supported {
+fn format_hotkey_label(combo: HotkeyCombo) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if combo.win {
+        parts.push(String::from("Win"));
+    }
+    if combo.ctrl {
+        parts.push(String::from("Ctrl"));
+    }
+    if combo.alt {
+        parts.push(String::from("Alt"));
+    }
+    if combo.shift {
+        parts.push(String::from("Shift"));
+    }
+    let key = match combo.vk {
+        0x30..=0x39 | 0x41..=0x5A => ((combo.vk as u8) as char).to_string(),
+        0x70..=0x7B => format!("F{}", combo.vk - 0x6F),
+        0x20 => String::from("Space"),
+        other => format!("0x{other:02X}"),
+    };
+    parts.push(key);
+    parts.join("+")
+}
+
+fn apply_capture_exclusion_with_status(hwnd: HWND, exclude: bool, supported: bool) -> String {
+    if !supported {
         let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
         eprintln!(
-            "ly-notch: WDA_EXCLUDEFROMCAPTURE requires Windows 10 build 19041+ (2004); keeping WDA_NONE."
+            "ly-notch: WDA_EXCLUDEFROMCAPTURE requires Windows 10 build 19041+; keeping WDA_NONE."
         );
-        return false;
+        return String::from("Capture Hide: Unsupported (Needs Win10 2004+)");
     }
 
-    if exclude {
-        let _ = unsafe { SetWindowDisplayAffinity(hwnd, WDA_NONE) };
-    }
     let affinity = if exclude {
         WDA_EXCLUDEFROMCAPTURE
     } else {
@@ -794,20 +915,38 @@ pub fn apply_capture_exclusion(hwnd: HWND, exclude: bool) -> bool {
     };
     let res = unsafe { SetWindowDisplayAffinity(hwnd, affinity) };
     if let Err(err) = res {
-        let last_err = unsafe { GetLastError() };
+        let code = unsafe { GetLastError() }.0;
         eprintln!(
-            "ly-notch: SetWindowDisplayAffinity(exclude={exclude}) failed: {err} (GetLastError={})",
-            last_err.0
+            "ly-notch: SetWindowDisplayAffinity(exclude={exclude}) failed: {err} (GetLastError={code})"
         );
-        false
-    } else {
-        let mut actual = 0u32;
-        if unsafe { GetWindowDisplayAffinity(hwnd, &mut actual) }.is_ok() {
-            eprintln!(
-                "ly-notch: GetWindowDisplayAffinity = 0x{:02x} (expected 0x{:02x})",
-                actual, affinity.0
-            );
-        }
-        true
+        return format!("Capture Hide: Error ({code})");
     }
+
+    let mut actual = 0u32;
+    if unsafe { GetWindowDisplayAffinity(hwnd, &mut actual) }.is_ok() {
+        eprintln!(
+            "ly-notch: GetWindowDisplayAffinity = 0x{:02x} (requested 0x{:02x})",
+            actual, affinity.0
+        );
+        if exclude && actual == WDA_EXCLUDEFROMCAPTURE.0 {
+            String::from("Capture Hide: Active (WDA=0x11)")
+        } else if !exclude {
+            format!("Capture Hide: Off (WDA=0x{:02x})", actual)
+        } else {
+            format!("Capture Hide: Mismatch (WDA=0x{:02x})", actual)
+        }
+    } else if exclude {
+        String::from("Capture Hide: Active (WDA=0x11)")
+    } else {
+        String::from("Capture Hide: Off (WDA=0x00)")
+    }
+}
+
+pub fn apply_capture_exclusion(hwnd: HWND, exclude: bool) -> bool {
+    let supported = cached_os_caps().supports_exclude_from_capture;
+    if exclude && !supported {
+        return false;
+    }
+    let status = apply_capture_exclusion_with_status(hwnd, exclude, supported);
+    !status.starts_with("Capture Hide: Error")
 }

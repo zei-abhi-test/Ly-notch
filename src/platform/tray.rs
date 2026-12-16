@@ -6,8 +6,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, PostMessageW,
-    SetForegroundWindow, TrackPopupMenu, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_STRING,
-    MF_UNCHECKED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
+    SetForegroundWindow, TrackPopupMenu, IDI_APPLICATION, MF_CHECKED, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 use windows::core::{w, PCWSTR};
 
@@ -55,9 +55,11 @@ impl TrayIcon {
 
     pub fn show_context_menu(
         hwnd: HWND,
-        is_hidden: bool,
+        _is_hidden: bool,
         exclude_capture: bool,
         capture_supported: bool,
+        capture_status: &str,
+        hotkey_label: &str,
         notif_hint: Option<&str>,
     ) -> Option<PlatformEvent> {
         unsafe {
@@ -65,12 +67,29 @@ impl TrayIcon {
                 return None;
             };
 
-            let toggle_label = if is_hidden {
-                w!("Show Notch (Win+J)")
-            } else {
-                w!("Hide Notch (Win+J)")
-            };
-            let _ = AppendMenuW(menu, MF_STRING, CMD_HIDE_SHOW as usize, toggle_label);
+            let status_wide: Vec<u16> = capture_status
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | MF_GRAYED,
+                0,
+                PCWSTR(status_wide.as_ptr()),
+            );
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+
+            let toggle_text = format!("Hide / Show Notch ({hotkey_label})");
+            let toggle_wide: Vec<u16> = toggle_text
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_HIDE_SHOW as usize,
+                PCWSTR(toggle_wide.as_ptr()),
+            );
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,

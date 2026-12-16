@@ -56,7 +56,7 @@ use crate::platform::volume_osd::VolumeOsdMonitor;
 use crate::platform::weather::spawn_weather_fetch;
 use crate::platform::window::{run_event_loop, NotchAppHandler, NotchWindow};
 use crate::ui::geometry::{
-    bubble_rect_from_snapshot, hit_test_island, pill_rect_from_snapshot, IslandHit,
+    bubble_rect_from_snapshot, hit_test_island, pill_rect_from_snapshot, IslandHit, PillRect,
 };
 use crate::ui::hit_test::{ControlId, CursorKind, HitRegistry, ScrollTarget};
 use crate::ui::renderer::Renderer;
@@ -322,6 +322,31 @@ impl<'a> AppState<'a> {
         }
     }
 
+    fn sync_window_rgn(&self, snapshot: &UiSnapshot, allow_drop_halo: bool) {
+        if self.springs.any_active()
+            || allow_drop_halo
+            || self.core.hovered
+            || self.core.shelf.drag_hovering
+        {
+            self.window.sync_hit_region(None);
+            return;
+        }
+        let scale = self.core.dpi_scale.max(1.0);
+        let pill = pill_rect_from_snapshot(snapshot, CANVAS_WIDTH, TOP_PADDING);
+        let bubble = bubble_rect_from_snapshot(snapshot, CANVAS_WIDTH, TOP_PADDING);
+        let to_phys = |r: PillRect| {
+            (
+                (r.x * scale).floor() as i32 - 6,
+                (r.y * scale).floor() as i32 - 6,
+                ((r.x + r.width) * scale).ceil() as i32 + 6,
+                ((r.y + r.height) * scale).ceil() as i32 + 6,
+                ((r.radius * scale).round() * 2.0 + 12.0).max(2.0) as i32,
+            )
+        };
+        self.window
+            .sync_hit_region(Some((to_phys(pill), bubble.map(to_phys))));
+    }
+
     fn suspend_idle_work(&mut self) {
         self.window.set_visible(false);
         self.hwnd_hidden = true;
@@ -431,6 +456,7 @@ impl<'a> AppState<'a> {
     fn render_if_visible(&mut self) {
         if self.core.is_visible() {
             let snapshot = self.make_snapshot();
+            self.sync_window_rgn(&snapshot, false);
             let _ = self
                 .renderer
                 .render(&snapshot, &self.core.theme, &mut self.hits);
@@ -813,6 +839,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 let inside = hit != IslandHit::Outside || in_drop_approach;
 
                 self.window.set_click_through(!inside);
+                self.sync_window_rgn(&snapshot, in_drop_approach);
                 if !inside {
                     self.hits.cancel_interaction();
                 }
@@ -1368,6 +1395,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
             );
         }
         let snapshot = self.make_snapshot();
+        self.sync_window_rgn(&snapshot, false);
         let _ = self
             .renderer
             .render(&snapshot, &self.core.theme, &mut self.hits);
@@ -1521,8 +1549,8 @@ fn main() -> Result<()> {
         weather: core.weather.clone(),
         ..UiSnapshot::default()
     };
-    renderer.render(&initial_snapshot, &core.theme, &mut hits)?;
     window.show_noactivate();
+    renderer.render(&initial_snapshot, &core.theme, &mut hits)?;
     window.set_capture_exclusion(core.config.general.hide_from_capture);
 
     let mut app = AppState {
@@ -1550,6 +1578,8 @@ fn main() -> Result<()> {
         bg_tx,
         bg_rx,
     };
+    app.sync_window_rgn(&initial_snapshot, false);
+    window.set_click_through(true);
     app.sync_sysmon();
     app.spawn_weather_refresh();
     window.sync_weather_timer(true);
