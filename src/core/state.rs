@@ -65,6 +65,7 @@ pub struct PillTarget {
     pub corner_radius: f32,
     pub content_opacity: f32,
     pub offset_x: f32,
+    pub offset_y: f32,
     pub bubble_width: f32,
     pub bubble_offset_x: f32,
     pub bubble_opacity: f32,
@@ -152,6 +153,7 @@ pub enum SystemOsdKind {
     CapsLock { enabled: bool },
     Battery { percent: u8, charging: bool },
     MicMute { muted: bool },
+    ShelfSaved { count: usize },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -168,6 +170,7 @@ pub enum TransientAlert {
 impl TransientAlert {
     pub fn duration_ms(&self) -> u32 {
         match self {
+            Self::SystemOsd(SystemOsdKind::ShelfSaved { .. }) => 3000,
             Self::SystemOsd(_) => 2200,
             Self::Notification(_) => 4500,
             Self::DeviceBanner { .. } => 3000,
@@ -261,6 +264,7 @@ pub struct UiSnapshot {
     pub corner_radius: f32,
     pub content_opacity: f32,
     pub offset_x: f32,
+    pub offset_y: f32,
     pub bubble_width: f32,
     pub bubble_offset_x: f32,
     pub bubble_opacity: f32,
@@ -306,6 +310,7 @@ impl Default for UiSnapshot {
             corner_radius: 16.0,
             content_opacity: 0.0,
             offset_x: 0.0,
+            offset_y: 0.0,
             bubble_width: 0.0,
             bubble_offset_x: 0.0,
             bubble_opacity: 0.0,
@@ -365,6 +370,7 @@ pub const TOP_PADDING: f32 = 8.0;
 pub struct NotchCore {
     pub hovered: bool,
     pub hidden_fullscreen: bool,
+    pub hidden_user: bool,
     pub dpi: f32,
     pub dpi_scale: f32,
     pub should_exit: bool,
@@ -393,6 +399,7 @@ impl Default for NotchCore {
         Self {
             hovered: false,
             hidden_fullscreen: false,
+            hidden_user: false,
             dpi: 96.0,
             dpi_scale: 1.0,
             should_exit: false,
@@ -448,6 +455,14 @@ impl NotchCore {
         cards
     }
 
+    pub fn default_pinned_card(&self) -> Option<CardKind> {
+        self.config
+            .general
+            .pinned_tab
+            .as_deref()
+            .and_then(CardKind::from_config_str)
+    }
+
     pub fn resolved_card(&self) -> CardKind {
         let cards = self.available_cards();
         if self.shelf.drag_hovering && cards.contains(&CardKind::Shelf) {
@@ -461,12 +476,12 @@ impl NotchCore {
                 return selected;
             }
         }
-        if cards.contains(&CardKind::Activity) {
+        if self.media.playback == PlaybackState::Playing && cards.contains(&CardKind::Media) {
+            CardKind::Media
+        } else if cards.contains(&CardKind::Activity) {
             CardKind::Activity
         } else if cards.contains(&CardKind::Media) {
             CardKind::Media
-        } else if cards.contains(&CardKind::Shelf) {
-            CardKind::Shelf
         } else {
             cards[0]
         }
@@ -485,9 +500,6 @@ impl NotchCore {
             && (self.media.playback == PlaybackState::Playing || self.media.track.is_some())
         {
             live.push(CardKind::Media);
-        }
-        if self.config.modules.file_shelf && !self.shelf.is_empty() {
-            live.push(CardKind::Shelf);
         }
 
         if live.is_empty() {
@@ -573,13 +585,28 @@ impl NotchCore {
     }
 
     pub fn target(&self) -> PillTarget {
-        if !self.is_visible() {
+        if self.hidden_user {
             return PillTarget {
                 width: 148.0,
                 height: 32.0,
                 corner_radius: self.theme.corner_radius_idle,
                 content_opacity: 0.0,
                 offset_x: 0.0,
+                offset_y: -(TOP_PADDING + 48.0),
+                bubble_width: 0.0,
+                bubble_offset_x: 0.0,
+                bubble_opacity: 0.0,
+            };
+        }
+
+        if self.is_hidden_fullscreen() {
+            return PillTarget {
+                width: 148.0,
+                height: 32.0,
+                corner_radius: self.theme.corner_radius_idle,
+                content_opacity: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
                 bubble_width: 0.0,
                 bubble_offset_x: 0.0,
                 bubble_opacity: 0.0,
@@ -593,6 +620,7 @@ impl NotchCore {
                 corner_radius: self.theme.corner_radius_expanded,
                 content_opacity: 1.0,
                 offset_x: 0.0,
+                offset_y: 0.0,
                 bubble_width: 0.0,
                 bubble_offset_x: 0.0,
                 bubble_opacity: 0.0,
@@ -606,6 +634,7 @@ impl NotchCore {
                 corner_radius: 22.0,
                 content_opacity: 1.0,
                 offset_x: 0.0,
+                offset_y: 0.0,
                 bubble_width: 0.0,
                 bubble_offset_x: 0.0,
                 bubble_opacity: 0.0,
@@ -624,6 +653,7 @@ impl NotchCore {
                 corner_radius: r,
                 content_opacity: 1.0,
                 offset_x: 0.0,
+                offset_y: 0.0,
                 bubble_width: 0.0,
                 bubble_offset_x: 0.0,
                 bubble_opacity: 0.0,
@@ -660,6 +690,7 @@ impl NotchCore {
                     corner_radius: radius,
                     content_opacity: opacity,
                     offset_x,
+                    offset_y: 0.0,
                     bubble_width: bubble_size,
                     bubble_offset_x,
                     bubble_opacity: 1.0,
@@ -672,6 +703,7 @@ impl NotchCore {
                 corner_radius: radius,
                 content_opacity: opacity,
                 offset_x: 0.0,
+                offset_y: 0.0,
                 bubble_width: 0.0,
                 bubble_offset_x: 0.0,
                 bubble_opacity: 0.0,
@@ -685,6 +717,7 @@ impl NotchCore {
                 corner_radius: 17.0,
                 content_opacity: 1.0,
                 offset_x: 0.0,
+                offset_y: 0.0,
                 bubble_width: 0.0,
                 bubble_offset_x: 0.0,
                 bubble_opacity: 0.0,
@@ -702,14 +735,34 @@ impl NotchCore {
             corner_radius: self.theme.corner_radius_idle,
             content_opacity: 0.0,
             offset_x: 0.0,
+            offset_y: 0.0,
             bubble_width: 0.0,
             bubble_offset_x: 0.0,
             bubble_opacity: 0.0,
         }
     }
 
+    pub fn is_hidden_fullscreen(&self) -> bool {
+        self.hidden_fullscreen && self.config.general.hide_in_fullscreen
+    }
+
     pub fn is_visible(&self) -> bool {
-        !(self.hidden_fullscreen && self.config.general.hide_in_fullscreen)
+        !self.hidden_user && !self.is_hidden_fullscreen()
+    }
+
+    pub fn toggle_user_hidden(&mut self) -> StateEffects {
+        let was_visible = self.is_visible();
+        self.hidden_user = !self.hidden_user;
+        if self.hidden_user {
+            self.hovered = false;
+            self.active_card = self.default_pinned_card();
+        }
+        let now_visible = self.is_visible();
+        StateEffects {
+            targets_changed: true,
+            visibility_changed: was_visible != now_visible,
+            visible: now_visible,
+        }
     }
 
     pub fn is_sysmon_active(&self) -> bool {
@@ -769,6 +822,9 @@ impl NotchCore {
 
         let changed = self.hovered != hovered;
         self.hovered = hovered;
+        if changed && !hovered {
+            self.active_card = self.default_pinned_card();
+        }
         StateEffects {
             targets_changed: changed,
             visibility_changed: false,
@@ -1103,9 +1159,9 @@ impl NotchCore {
         self.apply_media_timeline(next, self.media.duration_ms, now)
     }
 
-    pub fn apply_clipboard_captured(&mut self, entries: Vec<ShelfItemKind>) -> usize {
+    pub fn apply_clipboard_captured(&mut self, entries: Vec<ShelfItemKind>) -> Option<u32> {
         if !self.config.modules.file_shelf || !self.shelf.auto_capture {
-            return 0;
+            return None;
         }
         let mut added = 0;
         for kind in entries {
@@ -1113,7 +1169,26 @@ impl NotchCore {
                 added += 1;
             }
         }
-        added
+        if added > 0 {
+            self.push_alert(TransientAlert::SystemOsd(SystemOsdKind::ShelfSaved {
+                count: self.shelf.len(),
+            }))
+        } else {
+            None
+        }
+    }
+
+    pub fn apply_files_dropped(&mut self, paths: Vec<std::path::PathBuf>) -> Option<u32> {
+        if !self.config.modules.file_shelf {
+            return None;
+        }
+        if self.shelf.add_paths(paths) > 0 {
+            self.push_alert(TransientAlert::SystemOsd(SystemOsdKind::ShelfSaved {
+                count: self.shelf.len(),
+            }))
+        } else {
+            None
+        }
     }
 
     pub fn apply_media_sessions(
@@ -1341,6 +1416,9 @@ impl NotchCore {
         self.scripts
             .retain(|id, _| config.script_modules.iter().any(|m| &m.id == id));
         self.config = config;
+        if let Some(pinned) = self.default_pinned_card() {
+            self.active_card = Some(pinned);
+        }
         let now_visible = self.is_visible();
         if !now_visible {
             self.hovered = false;
@@ -1609,5 +1687,64 @@ mod tests {
         }]);
         let recall = core.handle_action(UiAction::ShelfRecallItem(0), t0);
         assert!(matches!(recall[0], PlatformCommand::CopyShelfItem(_)));
+    }
+
+    #[test]
+    fn shelf_capture_triggers_3s_toast_without_pinning_compact_slot() {
+        let mut core = NotchCore::default();
+        let dur = core.apply_clipboard_captured(vec![ShelfItemKind::Text {
+            text: "snippet".into(),
+        }]);
+        assert_eq!(dur, Some(3000));
+        assert!(matches!(
+            core.active_alert,
+            Some(TransientAlert::SystemOsd(SystemOsdKind::ShelfSaved { count: 1 }))
+        ));
+        assert_eq!(core.resolve_compact_slots(), (None, None));
+        assert_eq!(core.advance_alert(), None);
+        assert!(core.active_alert.is_none());
+    }
+
+    #[test]
+    fn collapsing_hover_resets_transient_tab_and_prefers_playing_media() {
+        let t0 = Instant::now();
+        let mut core = NotchCore::default();
+        core.apply_media_metadata(Some(MediaTrack {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album_art: None,
+            source_app: "Spotify".into(),
+        }));
+        core.apply_playback(PlaybackState::Playing, t0);
+
+        let _ = core.apply_hover(true);
+        let _ = core.handle_action(UiAction::SelectCard(CardKind::Audio), t0);
+        assert_eq!(core.resolved_card(), CardKind::Audio);
+
+        let _ = core.apply_hover(false);
+        let _ = core.apply_hover(true);
+        assert_eq!(core.resolved_card(), CardKind::Media);
+    }
+
+    #[test]
+    fn user_hide_toggle_slides_upward_and_blocks_hover() {
+        let mut core = NotchCore::default();
+        let _ = core.apply_hover(true);
+        assert!(core.hovered);
+
+        let fx = core.toggle_user_hidden();
+        assert!(fx.visibility_changed);
+        assert!(!fx.visible);
+        assert!(!core.hovered);
+        assert!(core.target().offset_y < -40.0);
+
+        let hover_while_hidden = core.apply_hover(true);
+        assert!(!hover_while_hidden.targets_changed);
+        assert!(!core.hovered);
+
+        let show_fx = core.toggle_user_hidden();
+        assert!(show_fx.visibility_changed);
+        assert!(show_fx.visible);
+        assert_eq!(core.target().offset_y, 0.0);
     }
 }

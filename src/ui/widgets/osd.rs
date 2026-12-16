@@ -63,5 +63,14 @@ pub fn present_system_osd(kind: SystemOsdKind, theme: &ThemeConfig) -> OsdPresen
                 theme.accent
             },
         },
+        SystemOsdKind::ShelfSaved { count } => OsdPresentation {
+            label: if count <= 1 {
+                "Shelf · Saved".to_string()
+            } else {
+                format!("Shelf ({count}) · Saved")
+            },
+            fill_ratio: None,
+            accent: theme.accent,
+        },
     }
 }

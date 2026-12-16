@@ -76,6 +76,7 @@ pub struct NotchSprings {
     pub corner_radius: Spring,
     pub content_opacity: Spring,
     pub offset_x: Spring,
+    pub offset_y: Spring,
     pub bubble_width: Spring,
     pub bubble_offset_x: Spring,
     pub bubble_opacity: Spring,
@@ -90,6 +91,7 @@ impl NotchSprings {
             corner_radius: Spring::new(target.corner_radius),
             content_opacity: Spring::new(target.content_opacity),
             offset_x: Spring::new(target.offset_x),
+            offset_y: Spring::new(target.offset_y),
             bubble_width: Spring::new(target.bubble_width),
             bubble_offset_x: Spring::new(target.bubble_offset_x),
             bubble_opacity: Spring::new(target.bubble_opacity),
@@ -102,6 +104,7 @@ impl NotchSprings {
         self.corner_radius.set_target(target.corner_radius);
         self.content_opacity.set_target(target.content_opacity);
         self.offset_x.set_target(target.offset_x);
+        self.offset_y.set_target(target.offset_y);
         self.bubble_width.set_target(target.bubble_width);
         self.bubble_offset_x.set_target(target.bubble_offset_x);
         self.bubble_opacity.set_target(target.bubble_opacity);
@@ -113,6 +116,7 @@ impl NotchSprings {
         self.corner_radius.step(params, dt);
         self.content_opacity.step(params, dt);
         self.offset_x.step(params, dt);
+        self.offset_y.step(params, dt);
         self.bubble_width.step(params, dt);
         self.bubble_offset_x.step(params, dt);
         self.bubble_opacity.step(params, dt);
@@ -124,6 +128,7 @@ impl NotchSprings {
             || self.corner_radius.is_active()
             || self.content_opacity.is_active()
             || self.offset_x.is_active()
+            || self.offset_y.is_active()
             || self.bubble_width.is_active()
             || self.bubble_offset_x.is_active()
             || self.bubble_opacity.is_active()
@@ -136,6 +141,7 @@ impl NotchSprings {
             corner_radius: self.corner_radius.value,
             content_opacity: self.content_opacity.value.clamp(0.0, 1.0),
             offset_x: self.offset_x.value,
+            offset_y: self.offset_y.value,
             bubble_width: self.bubble_width.value.max(0.0),
             bubble_offset_x: self.bubble_offset_x.value,
             bubble_opacity: self.bubble_opacity.value.clamp(0.0, 1.0),

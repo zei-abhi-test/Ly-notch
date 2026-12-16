@@ -27,10 +27,12 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_REGULAR,
-    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWriteCreateFactory, IDWriteFactory, IDWriteInlineObject, IDWriteTextFormat,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -58,6 +60,7 @@ use crate::core::timer::{TimerMode, TimerStatus};
 use crate::ui::geometry::{bubble_rect_from_snapshot, pill_rect_from_snapshot, PillRect};
 use crate::ui::hit_test::{ControlId, CursorKind, HitRegion, HitRegistry, RectF};
 use crate::ui::widgets::activity::status_color;
+use crate::ui::widgets::audio::format_audio_device_name;
 use crate::ui::widgets::links::{browser_accent_color, domain_subtitle, short_browser_tag};
 use crate::ui::widgets::osd::present_system_osd;
 use crate::ui::widgets::shelf::shelf_badge_color;
@@ -189,7 +192,7 @@ impl Renderer {
                 13.0,
                 w!("en-US"),
             )?;
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            configure_ellipsis_trimming(&dwrite_factory, &fmt);
             let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             fmt
@@ -204,7 +207,7 @@ impl Renderer {
                 11.0,
                 w!("en-US"),
             )?;
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            configure_ellipsis_trimming(&dwrite_factory, &fmt);
             let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             fmt
@@ -219,7 +222,7 @@ impl Renderer {
                 11.0,
                 w!("en-US"),
             )?;
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            configure_ellipsis_trimming(&dwrite_factory, &fmt);
             let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             fmt
@@ -721,21 +724,30 @@ impl Renderer {
             radiusX: radius,
             radiusY: radius,
         };
-        let d2d_rect = bg.rect;
+        let pad_x = if rect.width > 14.0 { 4.0 } else { 1.0 };
+        let clip_rect = D2D_RECT_F {
+            left: rect.x + pad_x,
+            top: rect.y,
+            right: (rect.x + rect.width - pad_x).max(rect.x + pad_x + 1.0),
+            bottom: rect.y + rect.height,
+        };
         let label_w: Vec<u16> = label.encode_utf16().collect();
 
         unsafe {
             self.dot_brush.SetColor(&to_d2d_color(base, fill_alpha));
             self.d2d_context.FillRoundedRectangle(&bg, &self.dot_brush);
+            self.d2d_context
+                .PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             self.text_brush.SetColor(&to_d2d_color(text_color, opacity));
             self.d2d_context.DrawText(
                 &label_w,
                 &self.center_format,
-                &d2d_rect,
+                &clip_rect,
                 &self.text_brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
+            self.d2d_context.PopAxisAlignedClip();
         }
 
         hits.push(HitRegion {
@@ -757,16 +769,20 @@ impl Renderer {
     ) {
         let mut x = pill.x + 14.0;
         let y = pill.y + 10.0;
+        let max_right = pill.x + pill.width - 32.0;
         for &card in &snapshot.available_cards {
             let (label, w) = match card {
-                CardKind::Media => ("Media", 44.0),
-                CardKind::Timer => ("Timer", 44.0),
-                CardKind::Audio => ("Audio", 44.0),
-                CardKind::SysMon => ("Stats", 42.0),
-                CardKind::Links => ("Links", 42.0),
-                CardKind::Activity => ("Live", 36.0),
+                CardKind::Media => ("Media", 42.0),
+                CardKind::Timer => ("Timer", 42.0),
+                CardKind::Audio => ("Audio", 42.0),
+                CardKind::SysMon => ("Stats", 40.0),
+                CardKind::Links => ("Links", 40.0),
+                CardKind::Activity => ("Live", 34.0),
                 CardKind::Shelf => ("Shelf", 40.0),
             };
+            if x + w > max_right {
+                break;
+            }
             let rect = RectF::new(x, y, w, 18.0);
             let active = snapshot.active_card == card;
             unsafe {
@@ -783,7 +799,7 @@ impl Renderer {
                     hits,
                 );
             }
-            x += w + 4.0;
+            x += w + 3.0;
         }
     }
 
@@ -1418,6 +1434,14 @@ impl Renderer {
             }
         }
 
+        let has_badge = snapshot.media_session_count > 1 || !snapshot.media_source_app.is_empty();
+        let badge_w = if has_badge { 70.0 } else { 0.0 };
+        let text_right = if has_badge {
+            pill.x + pill.width - badge_w - 20.0
+        } else {
+            pill.x + pill.width - 16.0
+        };
+
         if tt < 1.0 && !self.prev_title.is_empty() {
             let out_alpha = (1.0 - tt) * snapshot.content_opacity;
             let slide = -tt * 6.0;
@@ -1426,13 +1450,13 @@ impl Renderer {
             let tr = D2D_RECT_F {
                 left: pill.x + 82.0,
                 top: content_top + slide,
-                right: pill.x + pill.width - 28.0,
+                right: text_right,
                 bottom: content_top + 19.0 + slide,
             };
             let ar = D2D_RECT_F {
                 left: pill.x + 82.0,
                 top: content_top + 18.0 + slide,
-                right: pill.x + pill.width - 28.0,
+                right: text_right,
                 bottom: content_top + 35.0 + slide,
             };
             unsafe {
@@ -1477,13 +1501,13 @@ impl Renderer {
         let title_rect = D2D_RECT_F {
             left: pill.x + 82.0,
             top: content_top + in_slide,
-            right: pill.x + pill.width - 28.0,
+            right: text_right,
             bottom: content_top + 19.0 + in_slide,
         };
         let artist_rect = D2D_RECT_F {
             left: pill.x + 82.0,
             top: content_top + 18.0 + in_slide,
-            right: pill.x + pill.width - 28.0,
+            right: text_right,
             bottom: content_top + 35.0 + in_slide,
         };
 
@@ -1512,6 +1536,7 @@ impl Renderer {
 
         let media_accent = self.lerped_media_accent(theme);
 
+        // Source app badge lives in the Media card's top-right corner so it never collides with top navigation tabs.
         if snapshot.media_session_count > 1 {
             let label = format!(
                 "{} {}/{}",
@@ -1526,8 +1551,8 @@ impl Renderer {
             unsafe {
                 self.draw_button(
                     ControlId::MediaSessionSwitch,
-                    RectF::new(pill.x + pill.width - 104.0, pill.y + 10.0, 72.0, 18.0),
-                    9.0,
+                    RectF::new(pill.x + pill.width - badge_w - 14.0, content_top + 1.0, badge_w, 17.0),
+                    8.5,
                     &label,
                     false,
                     snapshot.content_opacity,
@@ -1538,24 +1563,46 @@ impl Renderer {
                 );
             }
         } else if !snapshot.media_source_app.is_empty() {
-            let app_w: Vec<u16> = snapshot.media_source_app.encode_utf16().collect();
-            let app_r = D2D_RECT_F {
-                left: pill.x + pill.width - 104.0,
-                top: pill.y + 10.0,
-                right: pill.x + pill.width - 28.0,
-                bottom: pill.y + 28.0,
+            let badge_rect = RectF::new(
+                pill.x + pill.width - badge_w - 14.0,
+                content_top + 1.0,
+                badge_w,
+                17.0,
+            );
+            let bg = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: badge_rect.x,
+                    top: badge_rect.y,
+                    right: badge_rect.x + badge_rect.width,
+                    bottom: badge_rect.y + badge_rect.height,
+                },
+                radiusX: 8.5,
+                radiusY: 8.5,
             };
+            let clip_r = D2D_RECT_F {
+                left: badge_rect.x + 5.0,
+                top: badge_rect.y,
+                right: badge_rect.x + badge_rect.width - 5.0,
+                bottom: badge_rect.y + badge_rect.height,
+            };
+            let app_w: Vec<u16> = snapshot.media_source_app.encode_utf16().collect();
             unsafe {
+                self.dot_brush
+                    .SetColor(&to_d2d_color(theme.surface, snapshot.content_opacity * 0.9));
+                self.d2d_context.FillRoundedRectangle(&bg, &self.dot_brush);
+                self.d2d_context
+                    .PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 self.text_brush
-                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity * 0.55));
+                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity * 0.72));
                 self.d2d_context.DrawText(
                     &app_w,
-                    &self.subtitle_format,
-                    &app_r,
+                    &self.center_format,
+                    &clip_r,
                     &self.text_brush,
                     D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
+                self.d2d_context.PopAxisAlignedClip();
             }
         }
 
@@ -2344,10 +2391,11 @@ impl Renderer {
             }
         } else {
             for (idx, dev) in snapshot.audio_devices.iter().take(3).enumerate() {
-                let short = if dev.is_bluetooth {
-                    format!("BT {}", dev.name)
+                let cleaned = format_audio_device_name(&dev.name);
+                let label = if dev.is_bluetooth {
+                    format!("• {cleaned}")
                 } else {
-                    dev.name.clone()
+                    cleaned
                 };
                 let rect = RectF::new(pill.x + 16.0 + (idx as f32) * 116.0, row_y, 108.0, 22.0);
                 unsafe {
@@ -2355,7 +2403,7 @@ impl Renderer {
                         ControlId::AudioDevice(idx),
                         rect,
                         7.0,
-                        &short,
+                        &label,
                         dev.is_default,
                         snapshot.content_opacity,
                         theme,
@@ -3328,6 +3376,21 @@ pub fn extract_dominant_accent(bgra_pixels: &[u8]) -> Option<RgbaColor> {
         b: (b * boost).clamp(0.0, 1.0),
         a: 1.0,
     })
+}
+
+unsafe fn configure_ellipsis_trimming(factory: &IDWriteFactory, fmt: &IDWriteTextFormat) {
+    unsafe {
+        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if let Ok(sign) = factory.CreateEllipsisTrimmingSign(fmt) {
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0,
+                delimiterCount: 0,
+            };
+            let inline_obj: Option<&IDWriteInlineObject> = Some(&sign);
+            let _ = fmt.SetTrimming(&trimming, inline_obj);
+        }
+    }
 }
 
 fn create_target_bitmap(

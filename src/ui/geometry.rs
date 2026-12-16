@@ -24,7 +24,7 @@ pub fn pill_rect_from_snapshot(
     let x = (canvas_width - snapshot.width) * 0.5 + snapshot.offset_x;
     PillRect {
         x,
-        y: top_padding,
+        y: top_padding + snapshot.offset_y,
         width: snapshot.width,
         height: snapshot.height,
         radius: snapshot.corner_radius,
@@ -43,7 +43,7 @@ pub fn bubble_rect_from_snapshot(
     let cx = canvas_width * 0.5 + snapshot.bubble_offset_x;
     Some(PillRect {
         x: cx - size * 0.5,
-        y: top_padding + (snapshot.height - size) * 0.5,
+        y: top_padding + snapshot.offset_y + (snapshot.height - size) * 0.5,
         width: size,
         height: size,
         radius: size * 0.5,

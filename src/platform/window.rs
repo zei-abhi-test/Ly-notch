@@ -2,11 +2,17 @@ use std::cell::Cell;
 use std::ffi::c_void;
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
-use windows::Win32::Graphics::Gdi::{ScreenToClient, HBRUSH};
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRoundRectRgn, DeleteObject, ScreenToClient, SetWindowRgn, HBRUSH, HRGN,
+    RGN_OR,
+};
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::INFINITE;
-use windows::Win32::UI::Input::KeyboardAndMouse::{DragDetect, ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    DragDetect, RegisterHotKey, ReleaseCapture, SetCapture, UnregisterHotKey, HOT_KEY_MODIFIERS,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, KillTimer, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
@@ -15,14 +21,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, MA_NOACTIVATE, MB_ICONINFORMATION, MSG,
     MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CAPTURECHANGED, WM_CLIPBOARDUPDATE,
-    WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_POWERBROADCAST, WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_INPUT, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_POWERBROADCAST,
+    WM_QUIT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_VISIBLE,
 };
 use windows::core::{w, Result};
 
+use crate::core::config::{parse_hotkey_spec, HotkeyCombo};
 use crate::core::events::PlatformEvent;
 use crate::platform::input::{read_raw_input, register_mouse_raw_input, RawInputEvent};
 use crate::platform::system_osd::handle_power_broadcast;
@@ -30,12 +37,16 @@ use crate::platform::time::FrameClock;
 use crate::platform::tray::{TrayIcon, WM_APP_TRAY};
 
 pub const WM_APP_WAKE: u32 = WM_APP + 1;
+const HOTKEY_TOGGLE_NOTCH: i32 = 1;
 const ALERT_TIMER_ID: usize = 1;
 const ACTIVITY_TIMER_ID: usize = 2;
 const FOCUS_TIMER_ID: usize = 3;
 const MEDIA_TIMER_ID: usize = 4;
 const SYSMON_TIMER_ID: usize = 5;
 const SHELF_FLASH_TIMER_ID: usize = 6;
+
+type PhysRoundedRect = (i32, i32, i32, i32, i32);
+type CachedRgnKey = Option<(PhysRoundedRect, Option<PhysRoundedRect>)>;
 
 pub struct NotchWindow {
     pub hwnd: HWND,
@@ -44,6 +55,9 @@ pub struct NotchWindow {
     active_media_timer: Cell<bool>,
     active_sysmon_timer: Cell<bool>,
     releasing_capture: Cell<bool>,
+    hotkey_registered: Cell<bool>,
+    cached_rgn: Cell<CachedRgnKey>,
+    rgn_initialized: Cell<bool>,
     arrow_cursor: HCURSOR,
     hand_cursor: HCURSOR,
 }
@@ -102,9 +116,105 @@ impl NotchWindow {
             active_media_timer: Cell::new(false),
             active_sysmon_timer: Cell::new(false),
             releasing_capture: Cell::new(false),
+            hotkey_registered: Cell::new(false),
+            cached_rgn: Cell::new(None),
+            rgn_initialized: Cell::new(false),
             arrow_cursor,
             hand_cursor,
         })
+    }
+
+    pub fn register_toggle_hotkey(&self, spec: &str) {
+        if self.hotkey_registered.get() {
+            unsafe {
+                let _ = UnregisterHotKey(self.hwnd, HOTKEY_TOGGLE_NOTCH);
+            }
+            self.hotkey_registered.set(false);
+        }
+
+        let primary = parse_hotkey_spec(spec).unwrap_or_else(HotkeyCombo::default_win_j);
+        let mods = |combo: HotkeyCombo| -> HOT_KEY_MODIFIERS {
+            let mut m = MOD_NOREPEAT;
+            if combo.win {
+                m |= MOD_WIN;
+            }
+            if combo.ctrl {
+                m |= MOD_CONTROL;
+            }
+            if combo.alt {
+                m |= MOD_ALT;
+            }
+            if combo.shift {
+                m |= MOD_SHIFT;
+            }
+            m
+        };
+
+        let ok = unsafe {
+            RegisterHotKey(self.hwnd, HOTKEY_TOGGLE_NOTCH, mods(primary), primary.vk)
+        };
+        if ok.is_ok() {
+            self.hotkey_registered.set(true);
+            return;
+        }
+
+        eprintln!(
+            "ly-notch: failed to register hotkey '{spec}'; falling back to Ctrl+Alt+J"
+        );
+        let fallback = HotkeyCombo::fallback_ctrl_alt_j();
+        if unsafe { RegisterHotKey(self.hwnd, HOTKEY_TOGGLE_NOTCH, mods(fallback), fallback.vk) }
+            .is_ok()
+        {
+            self.hotkey_registered.set(true);
+        } else {
+            eprintln!("ly-notch: fallback hotkey Ctrl+Alt+J also failed to register");
+        }
+    }
+
+    /// Clip the OS HWND hit region strictly to the visible pill (+ optional detached bubble)
+    /// so transparent space beside the pill passes mouse clicks directly to apps underneath.
+    pub fn sync_hit_region(&self, key: CachedRgnKey) {
+        if self.rgn_initialized.get() && self.cached_rgn.get() == key {
+            return;
+        }
+        self.rgn_initialized.set(true);
+        self.cached_rgn.set(key);
+
+        unsafe {
+            let Some((main, bubble)) = key else {
+                let _ = SetWindowRgn(self.hwnd, HRGN::default(), false);
+                return;
+            };
+            let main_rgn =
+                CreateRoundRectRgn(main.0, main.1, main.2, main.3, main.4, main.4);
+            if main_rgn.is_invalid() {
+                return;
+            }
+            if let Some(b) = bubble {
+                let b_rgn = CreateRoundRectRgn(b.0, b.1, b.2, b.3, b.4, b.4);
+                if !b_rgn.is_invalid() {
+                    let _ = CombineRgn(main_rgn, main_rgn, b_rgn, RGN_OR);
+                    let _ = DeleteObject(b_rgn);
+                }
+            }
+            if SetWindowRgn(self.hwnd, main_rgn, false) == 0 {
+                let _ = DeleteObject(main_rgn);
+            }
+        }
+    }
+
+    pub fn stop_all_timers(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, ALERT_TIMER_ID);
+            let _ = KillTimer(self.hwnd, ACTIVITY_TIMER_ID);
+            let _ = KillTimer(self.hwnd, FOCUS_TIMER_ID);
+            let _ = KillTimer(self.hwnd, MEDIA_TIMER_ID);
+            let _ = KillTimer(self.hwnd, SYSMON_TIMER_ID);
+            let _ = KillTimer(self.hwnd, SHELF_FLASH_TIMER_ID);
+        }
+        self.active_focus_interval.set(None);
+        self.active_media_timer.set(false);
+        self.active_sysmon_timer.set(false);
     }
 
     pub fn set_click_through(&self, transparent: bool) {
@@ -278,6 +388,7 @@ pub trait NotchAppHandler {
     fn should_drag_out_on_down(&self, x: f32, y: f32) -> bool;
     fn hit_test_island_client(&self, x: f32, y: f32) -> bool;
     fn is_pointer_cursor(&self) -> bool;
+    fn is_user_hidden(&self) -> bool;
 }
 
 struct LoopBridge {
@@ -288,6 +399,7 @@ struct LoopBridge {
     should_drag: unsafe fn(*mut c_void, f32, f32) -> bool,
     hit_test: unsafe fn(*mut c_void, f32, f32) -> bool,
     pointer_cursor: unsafe fn(*mut c_void) -> bool,
+    user_hidden: unsafe fn(*const c_void) -> bool,
 }
 
 unsafe fn dispatch_trampoline<H: NotchAppHandler>(ptr: *mut c_void, event: PlatformEvent) {
@@ -310,6 +422,20 @@ unsafe fn pointer_cursor_trampoline<H: NotchAppHandler>(ptr: *mut c_void) -> boo
     unsafe { &*(ptr as *const H) }.is_pointer_cursor()
 }
 
+unsafe fn user_hidden_trampoline<H: NotchAppHandler>(ptr: *const c_void) -> bool {
+    unsafe { &*(ptr as *const H) }.is_user_hidden()
+}
+
+impl Drop for NotchWindow {
+    fn drop(&mut self) {
+        if self.hotkey_registered.get() {
+            unsafe {
+                let _ = UnregisterHotKey(self.hwnd, HOTKEY_TOGGLE_NOTCH);
+            }
+        }
+    }
+}
+
 pub fn run_event_loop<H: NotchAppHandler>(
     window: &NotchWindow,
     frame_waitable: HANDLE,
@@ -323,6 +449,7 @@ pub fn run_event_loop<H: NotchAppHandler>(
         should_drag: should_drag_trampoline::<H>,
         hit_test: hit_test_trampoline::<H>,
         pointer_cursor: pointer_cursor_trampoline::<H>,
+        user_hidden: user_hidden_trampoline::<H>,
     };
     unsafe {
         SetWindowLongPtrW(
@@ -571,9 +698,18 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_APP_TRAY => {
             if (lparam.0 as u32) == WM_RBUTTONUP {
-                if let Some(event) = TrayIcon::show_context_menu(hwnd) {
+                let hidden = get_bridge(hwnd)
+                    .map(|b| unsafe { (b.user_hidden)(b.handler as *const c_void) })
+                    .unwrap_or(false);
+                if let Some(event) = TrayIcon::show_context_menu(hwnd, hidden) {
                     emit_event(hwnd, event);
                 }
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if wparam.0 == HOTKEY_TOGGLE_NOTCH as usize {
+                emit_event(hwnd, PlatformEvent::HotkeyToggleHide);
             }
             LRESULT(0)
         }
