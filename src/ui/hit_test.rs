@@ -59,6 +59,22 @@ pub enum ControlId {
     LinkDelete(usize),
     LinkAdd,
     MicPrivacyDot,
+    CalendarPrev,
+    CalendarNext,
+    WeatherRefresh,
+    DashboardStatusCycle,
+    QuickShelfHeader,
+    QuickShelfTile(usize),
+    QuickLinkTile(usize),
+    ThemePresetBtn(usize),
+    ThemeAccentBtn(usize),
+    ThemeWidthDec,
+    ThemeWidthInc,
+    ThemeHeightDec,
+    ThemeHeightInc,
+    ThemeScaleDec,
+    ThemeScaleInc,
+    ThemeResetBtn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

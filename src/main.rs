@@ -17,8 +17,7 @@ use crate::core::events::{
     CardKind, PlatformCommand, PlatformEvent, PlaybackState, UiAction,
 };
 use crate::core::state::{
-    NotchCore, StateEffects, TransientAlert, UiSnapshot, CANVAS_MAX_HEIGHT, CANVAS_MAX_WIDTH,
-    TOP_PADDING,
+    NotchCore, StateEffects, TransientAlert, UiSnapshot, TOP_PADDING,
 };
 use crate::platform::audio_devices::{set_default_audio_endpoint, AudioDeviceMonitor};
 use crate::platform::audio_loopback::AudioLoopbackMonitor;
@@ -45,7 +44,9 @@ use crate::platform::privacy::PrivacyMonitor;
 use crate::platform::scripts::ScriptRunner;
 use crate::platform::sysmon::SysMonCollector;
 use crate::platform::system_osd::SystemOsdMonitor;
+use crate::platform::time::local_calendar_date;
 use crate::platform::volume_osd::VolumeOsdMonitor;
+use crate::platform::weather::spawn_weather_fetch;
 use crate::platform::window::{run_event_loop, NotchAppHandler, NotchWindow};
 use crate::ui::geometry::{
     bubble_rect_from_snapshot, hit_test_island, pill_rect_from_snapshot, IslandHit, PillRect,
@@ -179,6 +180,7 @@ struct AppState<'a> {
     start_instant: Instant,
     sysmon_sampling: bool,
     hwnd_hidden: bool,
+    seek_bar_hover_t: f32,
     bg_tx: Sender<PlatformEvent>,
     bg_rx: Receiver<PlatformEvent>,
 }
@@ -257,8 +259,9 @@ impl<'a> AppState<'a> {
             }
         }
         let scale = self.core.dpi_scale.max(1.0);
-        let pill = pill_rect_from_snapshot(snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
-        let bubble = bubble_rect_from_snapshot(snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
+        let cw = self.core.canvas_width();
+        let pill = pill_rect_from_snapshot(snapshot, cw, TOP_PADDING);
+        let bubble = bubble_rect_from_snapshot(snapshot, cw, TOP_PADDING);
         let to_phys = |r: PillRect| {
             (
                 (r.x * scale).floor() as i32,
@@ -283,16 +286,30 @@ impl<'a> AppState<'a> {
         self.sysmon_sampling = false;
     }
 
+    fn spawn_weather_refresh(&self) {
+        let d = &self.core.config.dashboard;
+        spawn_weather_fetch(
+            self.window.hwnd,
+            self.bg_tx.clone(),
+            d.city.clone(),
+            d.latitude,
+            d.longitude,
+            d.temperature_unit.clone(),
+        );
+    }
+
     fn resume_from_hide(&mut self) {
         self.hwnd_hidden = false;
         self.window.set_visible(true);
+        self.core.apply_local_date(local_calendar_date());
         self.sync_sysmon();
         self.window
             .sync_focus_timer(self.core.timer.recommended_tick_ms());
         self.sync_media_runtime();
-        if let Some(ref alert) = self.core.active_alert {
+        if let Some(ref alert) = self.core.popups.active {
             self.window.sync_alert_timer(Some(alert.duration_ms()));
         }
+        self.window.sync_weather_timer(true);
         self.reschedule_activity_timer();
     }
 
@@ -332,9 +349,9 @@ impl<'a> AppState<'a> {
             media_elapsed_text,
             media_duration_text,
             bars: self.visualizer.bars,
-            active_alert: self.core.active_alert.clone(),
+            active_alert: self.core.popups.active.clone(),
             battery: self.core.battery,
-            privacy: self.core.privacy,
+            privacy: self.core.privacy.clone(),
             volume_level: self.core.volume_level,
             volume_muted: self.core.volume_muted,
             audio_devices: self.core.audio_devices.clone(),
@@ -346,6 +363,14 @@ impl<'a> AppState<'a> {
             sysmon_disk_ceil: self.sysmon_anim.disk_display_max,
             sysmon_net_ceil: self.sysmon_anim.net_display_max,
             links: self.core.config.links.clone(),
+            calendar_today: self.core.calendar_today,
+            calendar_view: self.core.calendar_view,
+            weather: self.core.weather.clone(),
+            dashboard_status_mode: self.core.dashboard_status_mode,
+            seek_bar_hover_t: self.seek_bar_hover_t,
+            size: self.core.config.size,
+            preset: crate::core::theme::ThemePreset::from_name(&self.core.config.theme.preset),
+            canvas_width: self.core.canvas_width(),
         }
     }
 
@@ -432,8 +457,14 @@ impl<'a> AppState<'a> {
                 PlatformCommand::LaunchLink(link) => {
                     let _ = launch_browser_link(&link);
                 }
-                PlatformCommand::SaveConfigLinks => {
+                PlatformCommand::SaveConfigLinks | PlatformCommand::SaveConfig => {
                     save_config_to_disk(&self.config_path, &self.core.config);
+                }
+                PlatformCommand::SyncWindowCanvasSize => {
+                    self.sync_monitor_layout();
+                }
+                PlatformCommand::RefreshWeather => {
+                    self.spawn_weather_refresh();
                 }
                 PlatformCommand::OpenAddLinkDialog => {
                     open_add_link_dialog(self.window.hwnd, self.bg_tx.clone());
@@ -493,8 +524,8 @@ impl<'a> AppState<'a> {
         };
         let (x, y, phys_w, phys_h, scale) = compute_notch_window_rect(
             &monitor,
-            CANVAS_MAX_WIDTH,
-            CANVAS_MAX_HEIGHT,
+            self.core.canvas_width(),
+            self.core.canvas_height(),
             self.core.config.general.top_margin,
         );
         self.core.dpi = monitor.dpi.max(96) as f32;
@@ -619,7 +650,9 @@ impl<'a> AppState<'a> {
             mass: new_cfg.physics.mass,
         };
         let monitor_changed = new_cfg.general.monitor != self.core.config.general.monitor
-            || new_cfg.general.top_margin != self.core.config.general.top_margin;
+            || new_cfg.general.top_margin != self.core.config.general.top_margin
+            || new_cfg.size != self.core.config.size;
+        let weather_changed = new_cfg.dashboard != self.core.config.dashboard;
         let hotkey_changed =
             new_cfg.general.toggle_hotkey != self.core.config.general.toggle_hotkey;
 
@@ -639,6 +672,9 @@ impl<'a> AppState<'a> {
         if monitor_changed {
             self.sync_monitor_layout();
         }
+        if weather_changed {
+            self.spawn_weather_refresh();
+        }
     }
 }
 
@@ -654,8 +690,9 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 }
                 let (lx, ly) = self.to_logical(x, y);
                 let snapshot = self.make_snapshot();
-                let pill = pill_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
-                let bubble = bubble_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
+                let cw = self.core.canvas_width();
+                let pill = pill_rect_from_snapshot(&snapshot, cw, TOP_PADDING);
+                let bubble = bubble_rect_from_snapshot(&snapshot, cw, TOP_PADDING);
                 let hit = hit_test_island(lx, ly, pill, bubble);
                 let in_drop_approach = self.core.config.modules.file_shelf
                     && is_primary_mouse_button_down()
@@ -722,8 +759,9 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 }
                 let (lx, ly) = self.to_logical(x, y);
                 let snapshot = self.make_snapshot();
-                let pill = pill_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
-                let bubble = bubble_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
+                let cw = self.core.canvas_width();
+                let pill = pill_rect_from_snapshot(&snapshot, cw, TOP_PADDING);
+                let bubble = bubble_rect_from_snapshot(&snapshot, cw, TOP_PADDING);
                 if hit_test_island(lx, ly, pill, bubble) != IslandHit::Outside {
                     self.dispatch_action(UiAction::VolumeScrollDelta(delta));
                 }
@@ -756,8 +794,8 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 let scale = (dpi.max(96) as f32) / 96.0;
                 self.core.dpi = dpi.max(96) as f32;
                 self.core.dpi_scale = scale;
-                let phys_w = (CANVAS_MAX_WIDTH * scale).round().max(1.0) as i32;
-                let phys_h = (CANVAS_MAX_HEIGHT * scale).round().max(1.0) as i32;
+                let phys_w = (self.core.canvas_width() * scale).round().max(1.0) as i32;
+                let phys_h = (self.core.canvas_height() * scale).round().max(1.0) as i32;
                 self.window.reposition(rect_x, rect_y, phys_w, phys_h);
                 let _ = self
                     .renderer
@@ -915,11 +953,27 @@ impl<'a> NotchAppHandler for AppState<'a> {
                 self.springs.set_targets(self.core.target());
                 self.render_if_visible();
             }
-            PlatformEvent::PrivacyChanged { camera, mic } => {
-                if self.core.apply_privacy(camera, mic) {
+            PlatformEvent::PrivacyChanged {
+                camera,
+                mic,
+                mic_app,
+            } => {
+                let (changed, dur) = self.core.apply_privacy(camera, mic, mic_app);
+                if let Some(d) = dur {
+                    self.sync_alert_timer_if_visible(Some(d));
+                }
+                if changed || dur.is_some() {
                     self.springs.set_targets(self.core.target());
                     self.render_if_visible();
                 }
+            }
+            PlatformEvent::WeatherUpdated(w) => {
+                self.core.apply_weather(w);
+                self.render_if_visible();
+            }
+            PlatformEvent::WeatherTick => {
+                self.core.apply_local_date(local_calendar_date());
+                self.spawn_weather_refresh();
             }
             PlatformEvent::ActivityReceived(payload) => {
                 if !self.core.config.modules.ipc {
@@ -1090,15 +1144,36 @@ impl<'a> NotchAppHandler for AppState<'a> {
         }
 
         let media_extrapolating = self.core.hovered
-            && self.core.resolved_card() == CardKind::Media
+            && matches!(self.core.resolved_card(), CardKind::Media | CardKind::Dashboard)
             && self.core.media.is_extrapolating();
+        let seek_hover_target = if self.core.hovered
+            && (self.hits.hovered == Some(ControlId::MediaSeekBar)
+                || self.hits.captured == Some(ControlId::MediaSeekBar))
+        {
+            1.0
+        } else {
+            0.0
+        };
+        let seek_hover_anim = (seek_hover_target - self.seek_bar_hover_t).abs() > 0.01;
         if dt <= 0.0 {
             return self.springs.any_active()
                 || self.visualizer.is_active()
                 || self.core.is_sysmon_active()
                 || media_extrapolating
+                || seek_hover_anim
                 || self.renderer.has_active_transitions();
         }
+
+        if seek_hover_anim {
+            let alpha = 1.0 - (-16.0 * dt.clamp(0.0, 0.033)).exp();
+            self.seek_bar_hover_t += (seek_hover_target - self.seek_bar_hover_t) * alpha;
+            if (seek_hover_target - self.seek_bar_hover_t).abs() <= 0.01 {
+                self.seek_bar_hover_t = seek_hover_target;
+            }
+        } else {
+            self.seek_bar_hover_t = seek_hover_target;
+        }
+        let seek_still_active = (seek_hover_target - self.seek_bar_hover_t).abs() > 0.01;
 
         self.springs.step_all(self.spring_params, dt);
         let vis_active = self.visualizer.step_bars(dt);
@@ -1118,6 +1193,7 @@ impl<'a> NotchAppHandler for AppState<'a> {
             || vis_active
             || self.core.is_sysmon_active()
             || media_extrapolating
+            || seek_still_active
             || self.renderer.has_active_transitions()
     }
 
@@ -1134,8 +1210,9 @@ impl<'a> NotchAppHandler for AppState<'a> {
         }
         let (lx, ly) = self.to_logical(x, y);
         let snapshot = self.make_snapshot();
-        let pill = pill_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
-        let bubble = bubble_rect_from_snapshot(&snapshot, CANVAS_MAX_WIDTH, TOP_PADDING);
+        let cw = self.core.canvas_width();
+        let pill = pill_rect_from_snapshot(&snapshot, cw, TOP_PADDING);
+        let bubble = bubble_rect_from_snapshot(&snapshot, cw, TOP_PADDING);
         hit_test_island(lx, ly, pill, bubble) != IslandHit::Outside
     }
 
@@ -1157,7 +1234,9 @@ fn main() -> Result<()> {
 
     let mut core = NotchCore::default();
     core.theme = config.theme.to_theme_config();
+    core.weather.city = config.dashboard.city.clone();
     core.config = config;
+    core.apply_local_date(local_calendar_date());
 
     let spring_params = SpringParams {
         stiffness: core.config.physics.stiffness,
@@ -1169,8 +1248,8 @@ fn main() -> Result<()> {
         .expect("at least one display monitor must be available");
     let (win_x, win_y, phys_w, phys_h, scale) = compute_notch_window_rect(
         &monitor,
-        CANVAS_MAX_WIDTH,
-        CANVAS_MAX_HEIGHT,
+        core.canvas_width(),
+        core.canvas_height(),
         core.config.general.top_margin,
     );
     core.dpi = monitor.dpi.max(96) as f32;
@@ -1210,11 +1289,17 @@ fn main() -> Result<()> {
         secondary_bubble: core.secondary_bubble_snapshot(),
         available_cards: core.available_cards(),
         bars: visualizer.bars,
-        active_alert: core.active_alert.clone(),
+        active_alert: core.popups.active.clone(),
         battery: core.battery,
-        privacy: core.privacy,
+        privacy: core.privacy.clone(),
         timer: core.timer_snapshot(),
         shelf: core.shelf_snapshot(),
+        calendar_today: core.calendar_today,
+        calendar_view: core.calendar_view,
+        weather: core.weather.clone(),
+        size: core.config.size,
+        preset: crate::core::theme::ThemePreset::from_name(&core.config.theme.preset),
+        canvas_width: core.canvas_width(),
         ..UiSnapshot::default()
     };
     renderer.render(&initial_snapshot, &core.theme, &mut hits)?;
@@ -1236,10 +1321,13 @@ fn main() -> Result<()> {
         start_instant: Instant::now(),
         sysmon_sampling: false,
         hwnd_hidden: false,
+        seek_bar_hover_t: 0.0,
         bg_tx,
         bg_rx,
     };
     app.sync_window_rgn(&initial_snapshot, false);
+    app.spawn_weather_refresh();
+    window.sync_weather_timer(true);
 
     run_event_loop(&window, frame_waitable, &mut app);
     Ok(())
