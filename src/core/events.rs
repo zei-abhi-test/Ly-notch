@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use crate::core::activities::{LiveActivityPayload, ScriptOutputPayload};
 use crate::core::config::LinkShortcutConfig;
 use crate::core::shelf::ShelfItem;
+use crate::core::theme::ThemePreset;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackState {
@@ -27,7 +28,40 @@ pub enum MediaControlAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeatherIcon {
+    Sun,
+    PartlyCloudy,
+    Cloudy,
+    Rain,
+    Storm,
+    Snow,
+    Fog,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeatherData {
+    pub city: String,
+    pub temp_display: String,
+    pub condition: String,
+    pub icon: WeatherIcon,
+    pub loaded: bool,
+}
+
+impl Default for WeatherData {
+    fn default() -> Self {
+        Self {
+            city: "Weather".to_string(),
+            temp_display: "--°".to_string(),
+            condition: "Loading…".to_string(),
+            icon: WeatherIcon::Sun,
+            loaded: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CardKind {
+    Dashboard,
     Media,
     Timer,
     Audio,
@@ -35,11 +69,13 @@ pub enum CardKind {
     Links,
     Activity,
     Shelf,
+    Theme,
 }
 
 impl CardKind {
     pub fn from_config_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "dashboard" | "home" => Some(Self::Dashboard),
             "media" => Some(Self::Media),
             "timer" => Some(Self::Timer),
             "audio" => Some(Self::Audio),
@@ -47,6 +83,7 @@ impl CardKind {
             "links" => Some(Self::Links),
             "live" | "activity" => Some(Self::Activity),
             "shelf" | "file_shelf" => Some(Self::Shelf),
+            "theme" | "customize" => Some(Self::Theme),
             _ => None,
         }
     }
@@ -91,6 +128,16 @@ pub enum UiAction {
     OpenLink(usize),
     DeleteLink(usize),
     OpenAddLinkDialog,
+    CalendarPrevMonth,
+    CalendarNextMonth,
+    WeatherRefresh,
+    DashboardCycleStatus,
+    ThemeSetPreset(ThemePreset),
+    ThemeSetAccent(usize),
+    ThemeAdjustWidth(f32),
+    ThemeAdjustHeight(f32),
+    ThemeAdjustScale(f32),
+    ThemeResetDefaults,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -112,6 +159,9 @@ pub enum PlatformCommand {
     ToggleMicMute,
     LaunchLink(LinkShortcutConfig),
     SaveConfigLinks,
+    SaveConfig,
+    SyncWindowCanvasSize,
+    RefreshWeather,
     OpenAddLinkDialog,
     DismissNotification(u32),
     ActivateNotification {
@@ -191,7 +241,10 @@ pub enum PlatformEvent {
     PrivacyChanged {
         camera: bool,
         mic: bool,
+        mic_app: Option<String>,
     },
+    WeatherUpdated(WeatherData),
+    WeatherTick,
     ActivityReceived(LiveActivityPayload),
     ActivityTick,
     ScriptModuleUpdated {

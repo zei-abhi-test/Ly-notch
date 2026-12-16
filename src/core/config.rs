@@ -1,6 +1,6 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::core::state::{RgbaColor, ThemeConfig};
+use crate::core::theme::{RgbaColor, ThemeConfig, ThemePreset};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MonitorSelection {
@@ -167,10 +167,14 @@ impl Default for PhysicsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct ThemeToml {
-    pub background: String,
-    pub surface: String,
-    pub text: String,
-    pub accent: String,
+    pub preset: String,
+    pub background: Option<String>,
+    pub card_surface: Option<String>,
+    pub surface: Option<String>,
+    pub border: Option<String>,
+    pub text: Option<String>,
+    pub text_muted: Option<String>,
+    pub accent: Option<String>,
     pub corner_radius_idle: f32,
     pub corner_radius_expanded: f32,
 }
@@ -178,26 +182,113 @@ pub struct ThemeToml {
 impl Default for ThemeToml {
     fn default() -> Self {
         Self {
-            background: "#09090B".to_string(),
-            surface: "#18181B".to_string(),
-            text: "#FAFAFA".to_string(),
-            accent: "#38BDF8".to_string(),
+            preset: "obsidian".to_string(),
+            background: None,
+            card_surface: None,
+            surface: None,
+            border: None,
+            text: None,
+            text_muted: None,
+            accent: None,
             corner_radius_idle: 16.0,
-            corner_radius_expanded: 28.0,
+            corner_radius_expanded: 26.0,
         }
     }
 }
 
 impl ThemeToml {
     pub fn to_theme_config(&self) -> ThemeConfig {
-        let defaults = ThemeConfig::default();
+        let base = ThemePreset::from_name(&self.preset).to_theme_config();
+        let bg = self
+            .background
+            .as_deref()
+            .and_then(parse_hex_color)
+            .unwrap_or(base.background);
+        let surf = self
+            .surface
+            .as_deref()
+            .and_then(parse_hex_color)
+            .unwrap_or(base.surface);
+        let card = self
+            .card_surface
+            .as_deref()
+            .and_then(parse_hex_color)
+            .unwrap_or(base.card_surface);
         ThemeConfig {
-            background: parse_hex_color(&self.background).unwrap_or(defaults.background),
-            surface: parse_hex_color(&self.surface).unwrap_or(defaults.surface),
-            text: parse_hex_color(&self.text).unwrap_or(defaults.text),
-            accent: parse_hex_color(&self.accent).unwrap_or(defaults.accent),
+            background: bg,
+            card_surface: card,
+            surface: surf,
+            border: self
+                .border
+                .as_deref()
+                .and_then(parse_hex_color)
+                .unwrap_or(base.border),
+            text: self
+                .text
+                .as_deref()
+                .and_then(parse_hex_color)
+                .unwrap_or(base.text),
+            text_muted: self
+                .text_muted
+                .as_deref()
+                .and_then(parse_hex_color)
+                .unwrap_or(base.text_muted),
+            accent: self
+                .accent
+                .as_deref()
+                .and_then(parse_hex_color)
+                .unwrap_or(base.accent),
             corner_radius_idle: self.corner_radius_idle.max(0.0),
             corner_radius_expanded: self.corner_radius_expanded.max(0.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SizeConfig {
+    pub compact_width: f32,
+    pub compact_height: f32,
+    pub dashboard_width: f32,
+    pub dashboard_height: f32,
+    pub ui_scale: f32,
+}
+
+impl Default for SizeConfig {
+    fn default() -> Self {
+        Self {
+            compact_width: 152.0,
+            compact_height: 32.0,
+            dashboard_width: 580.0,
+            dashboard_height: 280.0,
+            ui_scale: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DashboardConfig {
+    pub city: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub temperature_unit: String,
+    pub widgets: Vec<String>,
+}
+
+impl Default for DashboardConfig {
+    fn default() -> Self {
+        Self {
+            city: "Bengaluru".to_string(),
+            latitude: 12.9716,
+            longitude: 77.5946,
+            temperature_unit: "celsius".to_string(),
+            widgets: vec![
+                "media".to_string(),
+                "shelf".to_string(),
+                "calendar".to_string(),
+                "weather".to_string(),
+            ],
         }
     }
 }
@@ -274,6 +365,8 @@ pub struct NotchConfig {
     pub general: GeneralConfig,
     pub physics: PhysicsConfig,
     pub theme: ThemeToml,
+    pub size: SizeConfig,
+    pub dashboard: DashboardConfig,
     pub modules: ModulesConfig,
     pub script_modules: Vec<ScriptModuleConfig>,
     pub links: Vec<LinkShortcutConfig>,
