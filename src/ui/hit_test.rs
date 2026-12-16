@@ -54,6 +54,9 @@ pub enum ControlId {
     AudioMuteToggle,
     AudioVolumeSlider,
     AudioDevice(usize),
+    LinkTile(usize),
+    LinkDelete(usize),
+    LinkAdd,
     MicPrivacyDot,
 }
 

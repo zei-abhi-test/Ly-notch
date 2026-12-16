@@ -21,7 +21,7 @@ use crate::core::state::{
 use crate::platform::audio_devices::{set_default_audio_endpoint, AudioDeviceMonitor};
 use crate::platform::audio_loopback::AudioLoopbackMonitor;
 use crate::platform::config_watcher::{
-    default_config_path, ensure_and_load_config, ConfigWatcher,
+    default_config_path, ensure_and_load_config, save_config_to_disk, ConfigWatcher,
 };
 use crate::platform::display::{
     compute_notch_window_rect, enable_per_monitor_dpi_v2, select_target_monitor,
@@ -32,6 +32,8 @@ use crate::platform::drop_shelf::{
 use crate::platform::fullscreen::FullscreenWatcher;
 use crate::platform::input::set_keyboard_raw_input;
 use crate::platform::ipc::IpcServer;
+use crate::platform::launcher::launch_browser_link;
+use crate::platform::link_dialog::open_add_link_dialog;
 use crate::platform::media_smtc::SmtcMonitor;
 use crate::platform::notifications::{activate_notification_app, NotificationMonitor};
 use crate::platform::privacy::PrivacyMonitor;
@@ -47,6 +49,7 @@ use crate::ui::hit_test::{ControlId, CursorKind, HitRegistry};
 use crate::ui::renderer::Renderer;
 use crate::ui::spring::{NotchSprings, SpringParams};
 use crate::ui::widgets::media::AudioVisualizer;
+use crate::ui::widgets::sysmon::SysMonAnimator;
 
 struct OleGuard;
 
@@ -155,6 +158,7 @@ struct AppState<'a> {
     spring_params: SpringParams,
     visualizer: AudioVisualizer,
     sysmon: SysMonCollector,
+    sysmon_anim: SysMonAnimator,
     hits: HitRegistry,
     renderer: Renderer,
     window: &'a NotchWindow,
@@ -189,7 +193,7 @@ impl<'a> AppState<'a> {
         if should_run && !self.sysmon_sampling {
             self.sysmon_sampling = true;
             let sample = self.sysmon.sample();
-            self.core.apply_sysmon_sample(sample);
+            self.core.apply_sysmon_sample(sample, Instant::now());
             self.window.sync_sysmon_timer(true);
         } else if !should_run && self.sysmon_sampling {
             self.sysmon_sampling = false;
@@ -241,7 +245,10 @@ impl<'a> AppState<'a> {
             script_pill: self.core.active_script_pill(),
             timer: self.core.timer_snapshot(),
             shelf: self.core.shelf_snapshot(),
-            sysmon: self.core.sysmon.snapshot(),
+            sysmon: self.core.sysmon.snapshot(Instant::now()),
+            sysmon_disk_ceil: self.sysmon_anim.disk_display_max,
+            sysmon_net_ceil: self.sysmon_anim.net_display_max,
+            links: self.core.config.links.clone(),
         }
     }
 
@@ -314,6 +321,15 @@ impl<'a> AppState<'a> {
                     if let Some(ref vo) = self.modules.volume_osd {
                         vo.toggle_mic_mute();
                     }
+                }
+                PlatformCommand::LaunchLink(link) => {
+                    let _ = launch_browser_link(&link);
+                }
+                PlatformCommand::SaveConfigLinks => {
+                    save_config_to_disk(&self.config_path, &self.core.config);
+                }
+                PlatformCommand::OpenAddLinkDialog => {
+                    open_add_link_dialog(self.window.hwnd, self.bg_tx.clone());
                 }
                 PlatformCommand::DismissNotification(id) => {
                     if let Some(ref notif) = self.modules.notifications {
@@ -433,6 +449,7 @@ impl<'a> AppState<'a> {
                     self.sysmon_sampling = false;
                     self.window.sync_sysmon_timer(false);
                 }
+                ModuleKind::Links => {}
             }
         }
         for kind in diff.enabled {
@@ -464,7 +481,10 @@ impl<'a> AppState<'a> {
                     self.modules.notifications =
                         NotificationMonitor::start(self.window.hwnd, self.bg_tx.clone());
                 }
-                ModuleKind::Visualizer | ModuleKind::Timer | ModuleKind::SystemMonitor => {}
+                ModuleKind::Visualizer
+                | ModuleKind::Timer
+                | ModuleKind::SystemMonitor
+                | ModuleKind::Links => {}
             }
         }
 
@@ -822,11 +842,17 @@ impl<'a> NotchAppHandler for AppState<'a> {
             PlatformEvent::SysMonTick => {
                 if self.core.is_sysmon_active() {
                     let sample = self.sysmon.sample();
-                    self.core.apply_sysmon_sample(sample);
+                    self.core.apply_sysmon_sample(sample, Instant::now());
                     self.render_if_visible();
                 } else {
                     self.sync_sysmon();
                 }
+            }
+            PlatformEvent::LinkSaved(link) => {
+                self.core.apply_link_saved(link);
+                save_config_to_disk(&self.config_path, &self.core.config);
+                self.springs.set_targets(self.core.target());
+                self.render_if_visible();
             }
             PlatformEvent::TrayToggleTimerRequested => {
                 if !self.core.config.modules.timer {
@@ -891,16 +917,25 @@ impl<'a> NotchAppHandler for AppState<'a> {
         }
 
         if dt <= 0.0 {
-            return self.springs.any_active() || self.visualizer.is_active();
+            return self.springs.any_active()
+                || self.visualizer.is_active()
+                || self.core.is_sysmon_active();
         }
 
         self.springs.step_all(self.spring_params, dt);
         let vis_active = self.visualizer.step_bars(dt);
+        if self.core.is_sysmon_active() {
+            self.sysmon_anim.step(
+                &self.core.sysmon.disk_mb_s_hist,
+                &self.core.sysmon.net_kbps_hist,
+                dt,
+            );
+        }
         let snapshot = self.make_snapshot();
         let _ = self
             .renderer
             .render(&snapshot, &self.core.theme, &mut self.hits);
-        self.springs.any_active() || vis_active
+        self.springs.any_active() || vis_active || self.core.is_sysmon_active()
     }
 
     fn should_drag_out_on_down(&self, x: f32, y: f32) -> bool {
@@ -1003,6 +1038,7 @@ fn main() -> Result<()> {
         spring_params,
         visualizer,
         sysmon: SysMonCollector::new(),
+        sysmon_anim: SysMonAnimator::default(),
         hits,
         renderer,
         window: &window,

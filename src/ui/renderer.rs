@@ -3,15 +3,18 @@ use std::mem::ManuallyDrop;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_OPTIONS,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_ROUNDED_RECT, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
-    ID2D1Geometry, ID2D1Image, ID2D1SolidColorBrush,
+    ID2D1Geometry, ID2D1Image, ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -51,7 +54,9 @@ use crate::core::timer::{TimerMode, TimerStatus};
 use crate::ui::geometry::{bubble_rect_from_snapshot, pill_rect_from_snapshot, PillRect};
 use crate::ui::hit_test::{ControlId, CursorKind, HitRegion, HitRegistry, RectF};
 use crate::ui::widgets::activity::status_color;
+use crate::ui::widgets::links::{browser_accent_color, domain_subtitle, short_browser_tag};
 use crate::ui::widgets::osd::present_system_osd;
+use crate::ui::widgets::sysmon::catmull_rom_bezier_pair;
 
 const CAMERA_DOT_COLOR: RgbaColor = RgbaColor::from_rgb_u8(0x22, 0xC5, 0x5E);
 const MIC_DOT_COLOR: RgbaColor = RgbaColor::from_rgb_u8(0xF9, 0x73, 0x16);
@@ -525,6 +530,7 @@ impl Renderer {
                 CardKind::Timer => self.draw_expanded_timer(pill, snapshot, theme, hits),
                 CardKind::Audio => self.draw_expanded_audio(pill, snapshot, theme, hits),
                 CardKind::SysMon => self.draw_expanded_sysmon(pill, snapshot, theme),
+                CardKind::Links => self.draw_expanded_links(pill, snapshot, theme, hits),
             }
         }
     }
@@ -625,9 +631,10 @@ impl Renderer {
                 CardKind::Media => ("Media", 44.0),
                 CardKind::Timer => ("Timer", 44.0),
                 CardKind::Audio => ("Audio", 44.0),
-                CardKind::SysMon => ("Stats", 44.0),
-                CardKind::Activity => ("Live", 38.0),
-                CardKind::Shelf => ("Shelf", 42.0),
+                CardKind::SysMon => ("Stats", 42.0),
+                CardKind::Links => ("Links", 42.0),
+                CardKind::Activity => ("Live", 36.0),
+                CardKind::Shelf => ("Shelf", 40.0),
             };
             let rect = RectF::new(x, y, w, 18.0);
             let active = snapshot.active_card == card;
@@ -645,7 +652,7 @@ impl Renderer {
                     hits,
                 );
             }
-            x += w + 5.0;
+            x += w + 4.0;
         }
     }
 
@@ -799,6 +806,28 @@ impl Renderer {
             }
             Some(CardKind::SysMon) => {
                 let label = format!("CPU {:.0}%  MEM {:.0}%", snapshot.sysmon.latest.cpu_pct, snapshot.sysmon.latest.mem_pct);
+                let label_w: Vec<u16> = label.encode_utf16().collect();
+                let r = D2D_RECT_F {
+                    left: pill.x + 14.0,
+                    top: pill.y,
+                    right: pill.x + pill.width - 14.0,
+                    bottom: pill.y + pill.height,
+                };
+                unsafe {
+                    self.text_brush
+                        .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+                    self.d2d_context.DrawText(
+                        &label_w,
+                        &self.subtitle_format,
+                        &r,
+                        &self.text_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+            }
+            Some(CardKind::Links) => {
+                let label = format!("Links ({})", snapshot.links.len());
                 let label_w: Vec<u16> = label.encode_utf16().collect();
                 let r = D2D_RECT_F {
                     left: pill.x + 14.0,
@@ -2274,6 +2303,8 @@ impl Renderer {
                 "CPU",
                 &cpu_val,
                 &snapshot.sysmon.cpu_hist,
+                1.0,
+                snapshot.sysmon.sub_t,
                 RgbaColor::from_rgb_u8(0x38, 0xBD, 0xF8),
                 snapshot.content_opacity,
                 theme,
@@ -2283,6 +2314,8 @@ impl Renderer {
                 "MEM",
                 &mem_val,
                 &snapshot.sysmon.mem_hist,
+                1.0,
+                snapshot.sysmon.sub_t,
                 RgbaColor::from_rgb_u8(0x22, 0xC5, 0x5E),
                 snapshot.content_opacity,
                 theme,
@@ -2291,7 +2324,9 @@ impl Renderer {
                 RectF::new(left_x, row1_y, card_w, card_h),
                 "DISK",
                 &disk_val,
-                &snapshot.sysmon.disk_hist,
+                &snapshot.sysmon.disk_mb_s_hist,
+                snapshot.sysmon_disk_ceil.max(1.0),
+                snapshot.sysmon.sub_t,
                 RgbaColor::from_rgb_u8(0xF5, 0x9E, 0x0B),
                 snapshot.content_opacity,
                 theme,
@@ -2300,7 +2335,9 @@ impl Renderer {
                 RectF::new(right_x, row1_y, card_w, card_h),
                 "NET",
                 &net_val,
-                &snapshot.sysmon.net_hist,
+                &snapshot.sysmon.net_kbps_hist,
+                snapshot.sysmon_net_ceil.max(64.0),
+                snapshot.sysmon.sub_t,
                 RgbaColor::from_rgb_u8(0xA7, 0x8B, 0xFA),
                 snapshot.content_opacity,
                 theme,
@@ -2314,6 +2351,8 @@ impl Renderer {
         title: &str,
         value: &str,
         history: &[f32],
+        y_ceil: f32,
+        sub_t: f32,
         accent: RgbaColor,
         opacity: f32,
         theme: &ThemeConfig,
@@ -2372,28 +2411,316 @@ impl Renderer {
             );
         }
 
-        if history.len() >= 2 {
+        if history.len() >= 4 {
             let graph_x = rect.x + 8.0;
             let graph_w = (rect.width - 16.0).max(8.0);
             let graph_bottom = rect.y + rect.height - 4.0;
-            let graph_h = 12.0;
-            let step_x = graph_w / (history.len() - 1) as f32;
+            let graph_h = 12.5;
+            let graph_top = graph_bottom - graph_h;
+            let step_dx = graph_w / 59.0;
+            let shift_x = sub_t.clamp(0.0, 1.0) * step_dx;
+
+            let pts: Vec<(f32, f32)> = history
+                .iter()
+                .enumerate()
+                .map(|(i, &val)| {
+                    let norm = (val / y_ceil.max(1e-4)).clamp(0.0, 1.0);
+                    let x = graph_x + (i as f32) * step_dx - shift_x;
+                    let y = graph_bottom - norm * graph_h;
+                    (x, y)
+                })
+                .collect();
+
+            let clip_rect = D2D_RECT_F {
+                left: graph_x,
+                top: graph_top - 1.5,
+                right: graph_x + graph_w,
+                bottom: graph_bottom + 1.0,
+            };
+
+            unsafe {
+                self.d2d_context
+                    .PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+                if let (Ok(stroke_path), Ok(area_path)) = (
+                    self.d2d_factory.CreatePathGeometry(),
+                    self.d2d_factory.CreatePathGeometry(),
+                ) {
+                    if let (Ok(s_sink), Ok(a_sink)) = (stroke_path.Open(), area_path.Open()) {
+                        s_sink.BeginFigure(
+                            D2D_POINT_2F { x: pts[0].0, y: pts[0].1 },
+                            D2D1_FIGURE_BEGIN_HOLLOW,
+                        );
+                        a_sink.BeginFigure(
+                            D2D_POINT_2F {
+                                x: pts[0].0,
+                                y: graph_bottom,
+                            },
+                            D2D1_FIGURE_BEGIN_FILLED,
+                        );
+                        a_sink.AddLine(D2D_POINT_2F { x: pts[0].0, y: pts[0].1 });
+
+                        let n = pts.len();
+                        for i in 0..(n - 1) {
+                            let p0 = pts[i.saturating_sub(1)];
+                            let p1 = pts[i];
+                            let p2 = pts[i + 1];
+                            let p3 = pts[(i + 2).min(n - 1)];
+                            let ((c1x, c1y), (c2x, c2y)) =
+                                catmull_rom_bezier_pair(p0, p1, p2, p3, graph_top, graph_bottom);
+                            let seg = D2D1_BEZIER_SEGMENT {
+                                point1: D2D_POINT_2F { x: c1x, y: c1y },
+                                point2: D2D_POINT_2F { x: c2x, y: c2y },
+                                point3: D2D_POINT_2F { x: p2.0, y: p2.1 },
+                            };
+                            s_sink.AddBezier(&seg);
+                            a_sink.AddBezier(&seg);
+                        }
+
+                        let last = pts[n - 1];
+                        a_sink.AddLine(D2D_POINT_2F {
+                            x: last.0,
+                            y: graph_bottom,
+                        });
+                        s_sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                        a_sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        let _ = s_sink.Close();
+                        let _ = a_sink.Close();
+
+                        let stops = [
+                            D2D1_GRADIENT_STOP {
+                                position: 0.0,
+                                color: to_d2d_color(accent, opacity * 0.30),
+                            },
+                            D2D1_GRADIENT_STOP {
+                                position: 1.0,
+                                color: to_d2d_color(accent, 0.0),
+                            },
+                        ];
+                        if let Ok(stop_col) = ID2D1RenderTarget::CreateGradientStopCollection(
+                            &self.d2d_context,
+                            &stops,
+                            D2D1_GAMMA_2_2,
+                            D2D1_EXTEND_MODE_CLAMP,
+                        ) {
+                            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                startPoint: D2D_POINT_2F {
+                                    x: graph_x,
+                                    y: graph_top,
+                                },
+                                endPoint: D2D_POINT_2F {
+                                    x: graph_x,
+                                    y: graph_bottom,
+                                },
+                            };
+                            if let Ok(grad) =
+                                self.d2d_context
+                                    .CreateLinearGradientBrush(&props, None, &stop_col)
+                            {
+                                self.d2d_context.FillGeometry(&area_path, &grad, None);
+                            }
+                        }
+
+                        self.dot_brush
+                            .SetColor(&to_d2d_color(accent, opacity * 0.95));
+                        self.d2d_context
+                            .DrawGeometry(&stroke_path, &self.dot_brush, 1.4, None);
+                    }
+                }
+
+                self.d2d_context.PopAxisAlignedClip();
+            }
+        }
+    }
+
+    unsafe fn draw_expanded_links(
+        &self,
+        pill: PillRect,
+        snapshot: &UiSnapshot,
+        theme: &ThemeConfig,
+        hits: &mut HitRegistry,
+    ) {
+        let header = if snapshot.links.is_empty() {
+            "Browser Links".to_string()
+        } else {
+            format!("Browser Links ({})", snapshot.links.len())
+        };
+        let header_w: Vec<u16> = header.encode_utf16().collect();
+        let header_r = D2D_RECT_F {
+            left: pill.x + 16.0,
+            top: pill.y + 34.0,
+            right: pill.x + pill.width - 104.0,
+            bottom: pill.y + 52.0,
+        };
+        unsafe {
+            self.text_brush
+                .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity));
+            self.d2d_context.DrawText(
+                &header_w,
+                &self.title_format,
+                &header_r,
+                &self.text_brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            self.draw_button(
+                ControlId::LinkAdd,
+                RectF::new(pill.x + pill.width - 88.0, pill.y + 34.0, 72.0, 18.0),
+                6.0,
+                "+ Add Link",
+                true,
+                snapshot.content_opacity,
+                theme,
+                UiAction::OpenAddLinkDialog,
+                false,
+                hits,
+            );
+        }
+
+        if snapshot.links.is_empty() {
+            let empty_w: Vec<u16> = "Click + Add Link to bind a URL to Chrome, Opera, Brave..."
+                .encode_utf16()
+                .collect();
+            let empty_r = D2D_RECT_F {
+                left: pill.x + 16.0,
+                top: pill.y + 64.0,
+                right: pill.x + pill.width - 16.0,
+                bottom: pill.y + 92.0,
+            };
+            unsafe {
+                self.text_brush
+                    .SetColor(&to_d2d_color(theme.text, snapshot.content_opacity * 0.65));
+                self.d2d_context.DrawText(
+                    &empty_w,
+                    &self.subtitle_format,
+                    &empty_r,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+            return;
+        }
+
+        let card_w = 172.0;
+        let card_h = 25.0;
+        let left_x = pill.x + 14.0;
+        let right_x = pill.x + 194.0;
+        let row0_y = pill.y + 57.0;
+        let row1_y = pill.y + 86.0;
+
+        for (idx, link) in snapshot.links.iter().take(4).enumerate() {
+            let col = idx % 2;
+            let row = idx / 2;
+            let x = if col == 0 { left_x } else { right_x };
+            let y = if row == 0 { row0_y } else { row1_y };
+            let tile_rect = RectF::new(x, y, card_w, card_h);
+
+            let tile_id = ControlId::LinkTile(idx);
+            let del_id = ControlId::LinkDelete(idx);
+            let tile_hovered = hits.hovered == Some(tile_id) || hits.hovered == Some(del_id);
+            let tile_pressed = hits.pressed == Some(tile_id);
+            let accent = browser_accent_color(&link.browser_name, &link.accent, theme.accent);
+
+            let bg_color = if tile_pressed {
+                accent
+            } else if tile_hovered {
+                RgbaColor {
+                    r: (theme.surface.r + 0.12).min(1.0),
+                    g: (theme.surface.g + 0.12).min(1.0),
+                    b: (theme.surface.b + 0.14).min(1.0),
+                    a: theme.surface.a,
+                }
+            } else {
+                theme.surface
+            };
+
+            let card_bg = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + card_w,
+                    bottom: y + card_h,
+                },
+                radiusX: 7.0,
+                radiusY: 7.0,
+            };
+            let dot = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: x + 7.0,
+                    top: y + card_h * 0.5 - 3.5,
+                    right: x + 14.0,
+                    bottom: y + card_h * 0.5 + 3.5,
+                },
+                radiusX: 3.5,
+                radiusY: 3.5,
+            };
+
+            let tag = short_browser_tag(&link.browser_name);
+            let domain = domain_subtitle(&link.url);
+            let text = if link.label.is_empty() {
+                domain
+            } else {
+                format!("{} · {}", link.label, tag)
+            };
+            let text_w: Vec<u16> = text.encode_utf16().collect();
+            let text_color = if tile_pressed {
+                theme.background
+            } else {
+                theme.text
+            };
+            let tr = D2D_RECT_F {
+                left: x + 18.0,
+                top: y,
+                right: x + card_w - 22.0,
+                bottom: y + card_h,
+            };
 
             unsafe {
                 self.dot_brush
-                    .SetColor(&to_d2d_color(accent, opacity * 0.95));
+                    .SetColor(&to_d2d_color(bg_color, snapshot.content_opacity * 0.95));
+                self.d2d_context
+                    .FillRoundedRectangle(&card_bg, &self.dot_brush);
+
+                self.dot_brush
+                    .SetColor(&to_d2d_color(accent, snapshot.content_opacity));
+                self.d2d_context.FillRoundedRectangle(&dot, &self.dot_brush);
+
+                self.text_brush
+                    .SetColor(&to_d2d_color(text_color, snapshot.content_opacity));
+                self.d2d_context.DrawText(
+                    &text_w,
+                    &self.subtitle_format,
+                    &tr,
+                    &self.text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
             }
-            for i in 0..(history.len() - 1) {
-                let p0 = D2D_POINT_2F {
-                    x: graph_x + (i as f32) * step_x,
-                    y: graph_bottom - history[i].clamp(0.0, 1.0) * graph_h,
-                };
-                let p1 = D2D_POINT_2F {
-                    x: graph_x + ((i + 1) as f32) * step_x,
-                    y: graph_bottom - history[i + 1].clamp(0.0, 1.0) * graph_h,
-                };
+
+            hits.push(HitRegion {
+                id: tile_id,
+                rect: tile_rect,
+                cursor: CursorKind::Pointer,
+                action: UiAction::OpenLink(idx),
+                draggable: false,
+                slider: false,
+            });
+
+            if tile_hovered {
                 unsafe {
-                    self.d2d_context.DrawLine(p0, p1, &self.dot_brush, 1.4, None);
+                    self.draw_button(
+                        del_id,
+                        RectF::new(x + card_w - 19.0, y + 4.0, 15.0, 17.0),
+                        4.0,
+                        "x",
+                        false,
+                        snapshot.content_opacity,
+                        theme,
+                        UiAction::DeleteLink(idx),
+                        false,
+                        hits,
+                    );
                 }
             }
         }
