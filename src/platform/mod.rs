@@ -10,6 +10,7 @@ pub mod media_smtc;
 pub mod notifications;
 pub mod privacy;
 pub mod scripts;
+pub mod sysmon;
 pub mod system_osd;
 pub mod time;
 pub mod tray;

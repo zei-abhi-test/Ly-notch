@@ -33,12 +33,14 @@ const ALERT_TIMER_ID: usize = 1;
 const ACTIVITY_TIMER_ID: usize = 2;
 const FOCUS_TIMER_ID: usize = 3;
 const MEDIA_TIMER_ID: usize = 4;
+const SYSMON_TIMER_ID: usize = 5;
 
 pub struct NotchWindow {
     pub hwnd: HWND,
     _tray: TrayIcon,
     active_focus_interval: Cell<Option<u32>>,
     active_media_timer: Cell<bool>,
+    active_sysmon_timer: Cell<bool>,
     releasing_capture: Cell<bool>,
     arrow_cursor: HCURSOR,
     hand_cursor: HCURSOR,
@@ -96,6 +98,7 @@ impl NotchWindow {
             _tray: tray,
             active_focus_interval: Cell::new(None),
             active_media_timer: Cell::new(false),
+            active_sysmon_timer: Cell::new(false),
             releasing_capture: Cell::new(false),
             arrow_cursor,
             hand_cursor,
@@ -227,6 +230,20 @@ impl NotchWindow {
             }
         }
         self.active_media_timer.set(active);
+    }
+
+    pub fn sync_sysmon_timer(&self, active: bool) {
+        if self.active_sysmon_timer.get() == active {
+            return;
+        }
+        unsafe {
+            if active {
+                let _ = SetTimer(self.hwnd, SYSMON_TIMER_ID, 1000, None);
+            } else {
+                let _ = KillTimer(self.hwnd, SYSMON_TIMER_ID);
+            }
+        }
+        self.active_sysmon_timer.set(active);
     }
 
     pub fn play_chime(&self) {
@@ -503,6 +520,9 @@ unsafe extern "system" fn wnd_proc(
                 }
                 MEDIA_TIMER_ID => {
                     emit_event(hwnd, PlatformEvent::MediaTick);
+                }
+                SYSMON_TIMER_ID => {
+                    emit_event(hwnd, PlatformEvent::SysMonTick);
                 }
                 _ => {}
             }
